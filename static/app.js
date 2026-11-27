@@ -260,6 +260,7 @@
 
   function clearData() {
     stopPlayer();
+    S.detailReq++;   // 読み込み中の詳細は、戻ってきても描かない（一覧が空のあいだに描くと落ちる）
     S.data = null; S.rows = []; S.byId = new Map(); S.view = []; S.cur = -1; S.sel.clear(); S.detail = null;
     S.ctx = new Map(); S.nreal = 0;
     $('detail').classList.remove('stale');
@@ -281,8 +282,9 @@
     S.ctx = new Map(); S.nreal = 0;
     S.rows = d.items.map((a) => ({
       id: a[0], st: a[1], stem: a[2], stemL: a[2].toLowerCase(), mask: a[3], flags: a[4], dec: a[5], memo: a[6], cells: a[7],
-      sp: a[8] || 0, df: a[9] || 0,
+      sp: a[8] || 0, df: a[9] || 0, dtc: a[10] || '',
     }));
+    S.showDtc = !!(d.csv && d.csv.has_dtc);
     // CSV に Species 列と DeleteFlag 列があれば、一覧に区分の列を出す
     S.showSp = !!(d.csv && d.csv.has_species);
     S.showDf = !!(d.csv && d.csv.has_delflag);
@@ -359,9 +361,11 @@
   // ------------------------------------------------------------ 一覧の見出しと絞り込み
   function buildHead() {
     const d = S.data;
-    const extra = (S.showSp ? ' 66px' : '') + (S.showDf ? ' 74px' : '');
-    const cols = `92px minmax(140px, 1.3fr) repeat(${S.nsrc}, 118px)${extra} minmax(104px, 170px) 48px minmax(70px, 1fr)`;
-    const minw = 92 + 140 + S.nsrc * 118 + (S.showSp ? 66 : 0) + (S.showDf ? 74 : 0) + 104 + 48 + 70;
+    const extra = (S.showDtc ? ' 156px' : '') + (S.showSp ? ' 66px' : '') + (S.showDf ? ' 74px' : '');
+    // 列の順: 所在、状態、判断のあとに、CSV の内容（DateTimeCorrected、Species、DeleteFlag）、最後にメモ。
+    // 窓が狭くても、状態と判断が先に見えるようにする
+    const cols = `92px minmax(140px, 1.3fr) repeat(${S.nsrc}, 118px) minmax(104px, 170px) 48px${extra} minmax(70px, 1fr)`;
+    const minw = 92 + 140 + S.nsrc * 118 + (S.showDtc ? 156 : 0) + (S.showSp ? 66 : 0) + (S.showDf ? 74 : 0) + 104 + 48 + 70;
     document.documentElement.style.setProperty('--cols', cols);
     document.documentElement.style.setProperty('--minw', minw + 'px');
     let h = '<div class="hrow"><div>Station</div><div>ファイル名</div>';
@@ -371,9 +375,11 @@
       const where = s.type === 'folder' && s.found && s.found.length ? s.found.join('\n') : (s.paths || [s.path]).join('\n');
       h += `<div class="src" title="${esc(where + dirs)}">${esc(s.name)}</div>`;
     }
+    h += '<div>状態</div><div>判断</div>';
+    if (S.showDtc) h += '<div title="CSV の DateTimeCorrected 列の値。1 本の動画に行が複数あって値が違うときは、/ で並べます">DateTimeCorrected</div>';
     if (S.showSp) h += '<div title="CSV の Species 列。NA、Add、そのほかの種名（Others）のどれか">Species</div>';
     if (S.showDf) h += '<div title="CSV の DeleteFlag 列">DeleteFlag</div>';
-    h += '<div>状態</div><div>判断</div><div>メモ</div></div>';
+    h += '<div>メモ</div></div>';
     $('thead').innerHTML = h;
   }
 
@@ -564,11 +570,12 @@
     let h = `<div class="${cls}" data-v="${v}"><div class="stn">${esc(S.data.stations[r.st])}</div>` +
       `<div class="fn" title="クリックで再生">${esc(r.stem)}</div>`;
     for (let b = 0; b < S.nsrc; b++) h += cellHtml(r, b);
+    h += (cx ? `<div title="前後の確認用に表示しています（判断は変えられません）。この動画の状態: ${stateTitle(r.flags)}">${ctxTags(cx)}</div>`
+      : `<div title="${stateTitle(r.flags)}">${tagsHtml(r.flags, true)}</div>`) + `<div class="dec ${r.dec}">${DEC_SHORT[r.dec]}</div>`;
+    if (S.showDtc) h += `<div class="dtc${r.dtc === 'NA' ? ' na' : ''}" title="${esc(r.dtc)}">${esc(r.dtc)}</div>`;
     if (S.showSp) h += `<div>${speciesHtml(r.sp)}</div>`;
     if (S.showDf) h += `<div>${delflagHtml(r.df)}</div>`;
-    h += (cx ? `<div title="前後の確認用に表示しています（判断は変えられません）。この動画の状態: ${stateTitle(r.flags)}">${ctxTags(cx)}</div>`
-      : `<div title="${stateTitle(r.flags)}">${tagsHtml(r.flags, true)}</div>`) + `<div class="dec ${r.dec}">${DEC_SHORT[r.dec]}</div>` +
-      `<div class="memo" title="${esc(r.memo)}">${esc(r.memo)}</div></div>`;
+    h += `<div class="memo" title="${esc(r.memo)}">${esc(r.memo)}</div></div>`;
     return h;
   }
   function renderRows() {
@@ -761,7 +768,7 @@
       if (req === S.detailReq) toast(e.message, true);
       return;
     }
-    if (req !== S.detailReq) return;
+    if (req !== S.detailReq || !S.data) return;
     S.detail = d;
     renderDetail(d);
     let first = null;

@@ -73,6 +73,25 @@ def csv_tags(cj, csv_meta):
             df |= delflag_code(r[i_df])
     return sp, df
 
+def csv_dtc(cj, csv_meta):
+    """動画の CSV の行の DateTimeCorrected。行が複数あって値が違えば「 / 」で並べる。列がないか空欄なら ''。
+
+    0.5.0 より前の走査結果には記録がないので、記録してある行（3 行まで）から求める。
+    """
+    if not cj:
+        return ''
+    if 'dtc' in cj:
+        return ' / '.join(cj['dtc'])
+    cols = [h.strip().casefold() for h in (csv_meta or {}).get('header', [])]
+    i = cols.index('datetimecorrected') if 'datetimecorrected' in cols else -1
+    vals = []
+    for r in cj.get('rows') or []:
+        v = r[i].strip() if 0 <= i < len(r) else ''
+        if v and v not in vals:
+            vals.append(v)
+    return ' / '.join(vals)
+
+
 STATE_LABELS = [
     (F_MISSING, '欠け'), (F_CSVONLY, 'CSV のみ'), (F_SIZE, 'サイズ違い'), (F_DUP, '場所内の重複'),
     (F_EXTDIFF, '拡張子違い'), (F_CSVEXT, 'CSV の拡張子違い'), (F_ZERO, 'サイズ 0'),
@@ -962,6 +981,7 @@ def run_scan(store, season, job, csv_only=False):
         i_sub = cols_cf.index('season_sub_folder') if 'season_sub_folder' in cols_cf else -1
         i_species = cols_cf.index('species') if 'species' in cols_cf else -1
         i_delflag = cols_cf.index('deleteflag') if 'deleteflag' in cols_cf else -1
+        i_dtc = cols_cf.index('datetimecorrected') if 'datetimecorrected' in cols_cf else -1
         station_sub = {}
         station_season = {}
         for fields in data['rows']:
@@ -990,9 +1010,15 @@ def run_scan(store, season, job, csv_only=False):
                     station_sub[station.casefold()] = ''
             if it['csv'] is None:
                 # sp, df: この動画のすべての行の、Species と DeleteFlag の区分
-                it['csv'] = {'n': 0, 'file': fname, 'ext': ext, 'dt': dt, 'rows': [], 'extn': {}, 'sp': 0, 'df': 0}
+                # dtc: DateTimeCorrected の値（行によって違えば、違う値を 3 つまで）
+                it['csv'] = {'n': 0, 'file': fname, 'ext': ext, 'dt': dt, 'rows': [], 'extn': {}, 'sp': 0, 'df': 0,
+                             'dtc': []}
             cj = it['csv']
             cj['n'] += 1
+            if 0 <= i_dtc < len(fields):
+                v = fields[i_dtc].strip()
+                if v and v not in cj['dtc'] and len(cj['dtc']) < 3:
+                    cj['dtc'].append(v)
             if 0 <= i_species < len(fields):
                 cj['sp'] |= species_code(fields[i_species])
             if 0 <= i_delflag < len(fields):
@@ -1017,7 +1043,7 @@ def run_scan(store, season, job, csv_only=False):
             # CSV に足す行の Season 列に使う綴り（この Season の行がすべて同じ綴りのときだけ）
             'season_name': list(season_names)[0] if len(season_names) == 1 else '',
             'i_sub': i_sub, 'station_sub': {k: v for k, v in station_sub.items() if v},
-            'i_species': i_species, 'i_delflag': i_delflag,
+            'i_species': i_species, 'i_delflag': i_delflag, 'i_dtc': i_dtc,
             # Season 列の綴りが 1 つでないときに使う、Station ごとの綴り（その Station の行がすべて同じときだけ）
             'station_season': ({k: v for k, v in station_season.items() if v} if len(season_names) > 1 else {}),
         }
@@ -1227,7 +1253,7 @@ def load_payload(store, season):
                 stations.append(r[1])
             sp, df = csv_tags(cj, csv_meta0)
             out.append([r[0], si, r[2], r[3], r[4] | csvext_flag(files, cj, used, ext_ref, r[9] or ''),
-                        _DEC_CODE.get(r[7] or '', ''), r[8] or '', cells, sp, df])
+                        _DEC_CODE.get(r[7] or '', ''), r[8] or '', cells, sp, df, csv_dtc(cj, csv_meta0)])
         gone = con.execute('SELECT COUNT(*) FROM gone').fetchone()[0]
     finally:
         con.close()
@@ -1253,6 +1279,7 @@ def load_payload(store, season):
                  # Species 列と DeleteFlag 列があるか（一覧に区分を出す）
                  'has_species': any(h.strip().casefold() == 'species' for h in csv_meta['header']),
                  'has_delflag': any(h.strip().casefold() == 'deleteflag' for h in csv_meta['header']),
+                 'has_dtc': any(h.strip().casefold() == 'datetimecorrected' for h in csv_meta['header']),
                  'fixed_cols': [csv_meta['i_season'], csv_meta['i_station'], csv_meta['i_file']],
                  # CSV に足す行の既定値（列番号 -> 値）。動画ごとに違う値は、動画の詳細のほうで返す
                  'defaults': {str(i): v for i, v in add_row_defaults(csv_meta, cfg['settings'], meta['season']).items()},
@@ -1747,7 +1774,7 @@ _ITEM_COLS = ('id, key, station, stem, mask, flags, files, csv, decision, memo, 
 def _source_columns(s):
     if s['type'] == 'folder':
         return [s['name'] + '_file', s['name'] + '_folder', s['name'] + '_size', s['name'] + '_mtime']
-    return [s['name'] + '_file', s['name'] + '_rows', s['name'] + '_DateTime',
+    return [s['name'] + '_file', s['name'] + '_rows', s['name'] + '_DateTime', s['name'] + '_DateTimeCorrected',
             s['name'] + '_Species', s['name'] + '_DeleteFlag']
 
 
@@ -1770,9 +1797,9 @@ def _source_values(it, s, season, csv_meta=None):
                 ' | '.join(str(x[1]) for x in fl), ' | '.join(mtime_text(x[2]) for x in fl)]
     cj = it['csv']
     if not cj:
-        return ['', '', '', '', '']
+        return ['', '', '', '', '', '']
     sp, df = csv_tags(cj, csv_meta)
-    return [cj['file'], cj['n'], cj['dt'], species_text(sp), delflag_text(df)]
+    return [cj['file'], cj['n'], cj['dt'], csv_dtc(cj, csv_meta), species_text(sp), delflag_text(df)]
 
 
 def season_counts(con):

@@ -162,6 +162,8 @@ main {
 .row .fn:hover { text-decoration: underline; text-decoration-color: var(--moss); }
 .row .stn { color: var(--muted); }
 .row .sp, .row .df { font-size: 12px; }
+.row .dtc { font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-variant-numeric: tabular-nums; }
+.row .dtc.na { color: var(--muted); }
 .row .sp.na, .row .df { color: var(--muted); }
 .row .sp.add { color: var(--moss); font-weight: 700; }
 .row .df.on { color: var(--bad, #a33a2a); font-weight: 700; }

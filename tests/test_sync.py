@@ -65,17 +65,18 @@ def build(base, delflag=True):
     for root in (hdd, nas_y):
         fixture.put(os.path.join(root, 'N250103', ST, 'IMG_0001.AVI'), body('z'))
 
-    def row(st, name, species='Deer', flag='FALSE', remarks='NA'):
+    def row(st, name, species='Deer', flag='FALSE', remarks='NA', dtc=''):
         tail = REAL_DEFAULT_TAIL.replace('Add', species).replace('FALSE,TRUE,FALSE,NA,', '%s,TRUE,FALSE,%s,' % (flag, remarks), 1)
         if not delflag:
             tail = tail.split(',', 1)[1]
-        return '%s,%s,%s,%s,2025-01-05T06:%02d:00Z,,,,%s' % (S, S, st, name, len(name) % 60, tail)
+        return '%s,%s,%s,%s,2025-01-05T06:%02d:00Z,%s,,,%s' % (S, S, st, name, len(name) % 60, dtc, tail)
 
     header = REAL_HEADER if delflag else REAL_HEADER.replace('DeleteFlag,', '')
     lines = [header,
              'N250103,N250103,%s,IMG_0001.AVI,2025-01-06T06:07:00Z,,,,%s' % (ST, REAL_DEFAULT_TAIL if delflag else REAL_DEFAULT_TAIL.split(',', 1)[1]),
-             row(ST, 'IMG_0001.AVI', 'シカ'), row(ST, 'IMG_0002.AVI'), row(ST, 'IMG_0003.AVI'),
-             row(ST, 'IMG_0005.AVI'), row(ST, 'IMG_0005.AVI', 'Boar'),       # E は 2 行ある
+             row(ST, 'IMG_0001.AVI', 'シカ', dtc='2025-01-05T07:12:00Z'), row(ST, 'IMG_0002.AVI', dtc='NA'), row(ST, 'IMG_0003.AVI'),
+             row(ST, 'IMG_0005.AVI', dtc='2025-01-05T08:00:00Z'),
+             row(ST, 'IMG_0005.AVI', 'Boar', dtc='2025-01-05T08:00:30Z'),    # E は 2 行ある（DateTimeCorrected が違う）
              row(ST, 'IMG_0007.AVI'), row(ST, 'IMG_0008.AVI', 'NA'),
              row(ST, 'IMG_0009.AVI', 'Add'),                                  # I: CSV にだけある。残す
              row(ST, 'IMG_0010.AVI'),                                         # J: CSV にだけある。削除する
@@ -263,6 +264,10 @@ def test_species_and_deleteflag_are_shown(env):
     assert code('IMG_0008') == (tm_core.SP_NA, tm_core.DF_FALSE)
     assert code('IMG_0009') == (tm_core.SP_ADD, tm_core.DF_FALSE)
     assert code('IMG_0004') == (0, 0)                                            # CSV に行がない
+    # DateTimeCorrected は、値をそのまま出す（行によって違えば並べる。空欄は空のまま）
+    assert p['csv']['has_dtc'] and items[(ST, 'IMG_0001')][10] == '2025-01-05T07:12:00Z'
+    assert items[(ST, 'IMG_0002')][10] == 'NA' and items[(ST, 'IMG_0003')][10] == '' and items[(ST, 'IMG_0004')][10] == ''
+    assert items[(ST, 'IMG_0005')][10] == '2025-01-05T08:00:00Z / 2025-01-05T08:00:30Z'
     assert [tm_core.species_code(v) for v in ('NA', '', ' na ', 'Add', 'ADD', 'Deer', 'Empty')] == [1, 1, 1, 2, 2, 4, 4]
     assert [tm_core.delflag_code(v) for v in ('TRUE', 'true', 'FALSE', 'False', '', 'NA')] == [2, 2, 1, 1, 4, 4]
     assert tm_core.species_text(3) == 'NA/Add' and tm_core.delflag_text(3) == 'TRUE/FALSE'
@@ -271,16 +276,18 @@ def test_species_and_deleteflag_are_shown(env):
     rows = {(x['Station'], x['File']): x for x in csv.DictReader(open(r['path'], encoding='utf-8-sig', newline=''))}
     assert (rows[(ST, 'IMG_0009')]['CSV_Species'], rows[(ST, 'IMG_0009')]['CSV_DeleteFlag']) == ('Add', 'FALSE')
     assert rows[(ST, 'IMG_0001')]['CSV_Species'] == 'Others' and rows[(ST, 'IMG_0004')]['CSV_Species'] == ''
+    assert rows[(ST, 'IMG_0001')]['CSV_DateTimeCorrected'] == '2025-01-05T07:12:00Z' and rows[(ST, 'IMG_0003')]['CSV_DateTimeCorrected'] == ''
     # 0.4.0 以前の走査結果（区分の記録がない）でも、記録してある行から区分を出す
     con = store.connect(S)
     for item_id, cj in con.execute("SELECT id, csv FROM items WHERE csv != ''").fetchall():
         d = json.loads(cj)
-        d.pop('sp'), d.pop('df')
+        d.pop('sp'), d.pop('df'), d.pop('dtc')
         con.execute('UPDATE items SET csv=? WHERE id=?', (json.dumps(d, ensure_ascii=False), item_id))
     con.commit()
     con.close()
     old = by_name(tm_core.load_payload(store, S))
     assert tuple(old[(ST, 'IMG_0009')][8:10]) == (tm_core.SP_ADD, tm_core.DF_FALSE)
+    assert old[(ST, 'IMG_0005')][10] == '2025-01-05T08:00:00Z / 2025-01-05T08:00:30Z' and old[(ST, 'IMG_0002')][10] == 'NA'
 
 
 # ---------------------------------------------------------------- 計画
