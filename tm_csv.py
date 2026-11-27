@@ -349,7 +349,7 @@ def _drop_partial(path, old, data):
 
 
 def write_updated(src, dst, meta, season, keyfunc, remove_keys, ext_new, add_rows,
-                  removed_path=None, progress=None, marks=None, match=None):
+                  removed_path=None, progress=None, marks=None, match=None, sets=None):
     """src を読みながら、変更を反映した CSV を dst に書く。
 
     remove_keys: 行を除く照合キーの集合
@@ -357,6 +357,8 @@ def write_updated(src, dst, meta, season, keyfunc, remove_keys, ext_new, add_row
     add_rows:    末尾に足す行（列の値のリスト）のリスト
     marks:       (列番号, 印の文字列, 照合キーの集合)。その行の列に印を付ける。None なら付けない
     match:       Season 列の値がこの Season のものかを決める関数（read_season と同じ）
+    sets:        照合キー -> [(列番号, 値)]。その動画の行の、その列を値に書き換える（DeleteFlag を TRUE にするなど）。
+                 すでにその値（大文字と小文字は区別しない）の行は変えない
     変更のないレコードは元のテキストのまま書く。戻り値は件数の辞書。
     """
     season_cf = season.strip().casefold()
@@ -371,7 +373,7 @@ def write_updated(src, dst, meta, season, keyfunc, remove_keys, ext_new, add_row
         removed_path = removed_path + '.part'
     try:
         res = _write_updated(src, dst, meta, season_cf, keyfunc, remove_keys, ext_new, add_rows,
-                             removed_path, progress, size, marks, match)
+                             removed_path, progress, size, marks, match, sets)
     except BaseException:
         for p in (dst, removed_path):
             try:
@@ -387,11 +389,12 @@ def write_updated(src, dst, meta, season, keyfunc, remove_keys, ext_new, add_row
 
 
 def _write_updated(src, dst, meta, season_cf, keyfunc, remove_keys, ext_new, add_rows,
-                   removed_path, progress, size, marks=None, match=None):
+                   removed_path, progress, size, marks=None, match=None, sets=None):
     enc, delim, eol = meta['encoding'], meta['delimiter'], meta['eol']
     i_season, i_station, i_file = meta['i_season'], meta['i_station'], meta['i_file']
     need = max(i_season, i_station, i_file)
-    n_removed = n_ext = nrec = n_marked = n_mark_kept = 0
+    n_removed = n_ext = nrec = n_marked = n_mark_kept = n_set = n_set_kept = 0
+    sets = sets or {}
     i_mark, mark_text, mark_keys = marks if marks else (-1, '', ())
     rem = None
     ctx = {}
@@ -446,6 +449,19 @@ def _write_updated(src, dst, meta, season_cf, keyfunc, remove_keys, ext_new, add
                                     changed = serialize(fields, delim, qa) + eol_of(raw)
                                 raw = changed
                                 n_marked += 1
+                        for i_set, val in (sets.get(key) or ()) if key is not None else ():
+                            if len(fields) <= i_set:
+                                fields += [''] * (i_set + 1 - len(fields))
+                            if fields[i_set].strip().casefold() == val.casefold():
+                                n_set_kept += 1
+                                continue
+                            changed = replace_field(raw, delim, i_set, val)
+                            if changed is None:         # 列が足りない行: 列を補って書き直す
+                                fields[i_set] = val
+                                changed = serialize(fields, delim, meta.get('quote_all', False)) + eol_of(raw)
+                            fields[i_set] = val
+                            raw = changed
+                            n_set += 1
                 out.write(raw)
                 last = raw
         finally:
@@ -457,4 +473,61 @@ def _write_updated(src, dst, meta, season_cf, keyfunc, remove_keys, ext_new, add
             for fields in add_rows:
                 out.write(serialize(fields, delim, meta.get('quote_all', False)) + eol)
     return {'removed': n_removed, 'ext_updated': n_ext, 'added': len(add_rows), 'records': nrec,
-            'marked': n_marked, 'mark_kept': n_mark_kept}
+            'marked': n_marked, 'mark_kept': n_mark_kept, 'set': n_set, 'set_kept': n_set_kept}
+
+
+def compare_rewrite(old_path, new_path, meta, allowed, progress=None):
+    """書き換えた CSV を、元の CSV と 1 レコードずつ見比べる。書き換えの処理とは別の手順で確かめるためのもの。
+
+    allowed(元の行の列の値) は、その行で変えてよい列番号の集合を返す（変更の対象でない行では空の集合）。
+    次のどれかに当たれば ValueError を出す。
+    - 元のレコードが、新しい CSV で欠けている、順序が違う
+    - 変えてよい列のほかが違う
+    戻り値は {'records': 元のレコード数, 'changed': [(レコード番号, 列番号, 元の値, 新しい値, 新しい行の列の値)],
+    'added': [末尾に足されたレコードの列の値]}。
+    """
+    enc, delim = meta['encoding'], meta['delimiter']
+    size = os.path.getsize(old_path)
+    changed, added = [], []
+    n = 0
+    with open(old_path, 'rb') as fa, open(new_path, 'rb') as fb:
+        ta = io.TextIOWrapper(fa, encoding=enc, newline='')
+        tb = io.TextIOWrapper(fb, encoding=enc, newline='')
+        ca, cb = {}, {}
+        ia, ib = iter_raw_records(ta, ca), iter_raw_records(tb, cb)
+        try:
+            ha, hb = next(ia), next(ib)
+        except StopIteration:
+            raise ValueError('CSV が空です')
+        ncols = len(parse_record(ha, delim))
+        ca['delim'] = cb['delim'] = delim
+        ca['ncols'] = cb['ncols'] = ncols
+        prev_a = ha
+        if ha != hb and ha.rstrip('\r\n') != hb.rstrip('\r\n'):
+            raise ValueError('見出しの行が元の CSV と違います')
+        for ra in ia:
+            n += 1
+            if progress is not None and n % 20000 == 0:
+                progress(fa.tell(), size)
+            try:
+                rb = next(ib)
+            except StopIteration:
+                raise ValueError('元の CSV の %d 番目のレコードから後ろが、新しい CSV にありません' % n)
+            prev_a = ra
+            if ra == rb:
+                continue
+            xa, xb = parse_record(ra, delim), parse_record(rb, delim)
+            if xa == xb and ra.rstrip('\r\n') == rb.rstrip('\r\n'):
+                continue                    # 最後の行に改行を補っただけ
+            ok = allowed(xa)
+            if len(xb) < len(xa):
+                raise ValueError('%d 番目のレコードの列が減っています' % n)
+            xa = xa + [''] * (len(xb) - len(xa))
+            for i, (va, vb) in enumerate(zip(xa, xb)):
+                if va != vb:
+                    if i not in ok:
+                        raise ValueError('%d 番目のレコードの、変えてはいけない列（%d 列目）が変わっています' % (n, i + 1))
+                    changed.append((n, i, va, vb, xb))
+        for rb in ib:
+            added.append(parse_record(rb, delim))
+    return {'records': n, 'changed': changed, 'added': added}

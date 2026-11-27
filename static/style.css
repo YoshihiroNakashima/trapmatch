@@ -161,6 +161,10 @@ main {
 .row .fn { font-weight: 700; cursor: pointer; }
 .row .fn:hover { text-decoration: underline; text-decoration-color: var(--moss); }
 .row .stn { color: var(--muted); }
+.row .sp, .row .df { font-size: 12px; }
+.row .sp.na, .row .df { color: var(--muted); }
+.row .sp.add { color: var(--moss); font-weight: 700; }
+.row .df.on { color: var(--bad, #a33a2a); font-weight: 700; }
 .cell { display: flex; align-items: center; gap: 6px; height: 100%; font-variant-numeric: tabular-nums; }
 .cell.miss { background: var(--amber-tint); color: var(--amber); }
 .row.sel .cell.miss, .row.cur .cell.miss { background: #f6e3b4; }
@@ -267,8 +271,11 @@ table.grid td.act { white-space: nowrap; }
 table.grid td.act button { padding: 2px 7px; }
 .setrow { display: flex; align-items: center; gap: 8px; margin: 6px 0; flex-wrap: wrap; }
 .setrow input[type="checkbox"] { accent-color: var(--moss); }
+.setrow.sub { margin-left: 26px; }
+.warnbox ul { margin: 4px 0 0 18px; padding: 0; }
 .pathline { display: flex; gap: 6px; }
 .pathline input { flex: 1; }
+.pathline textarea { flex: 1; min-height: 0; resize: vertical; font: inherit; line-height: 1.5; padding: 4px 6px; white-space: pre; overflow-x: auto; }
 .blist { border: 1px solid var(--line); border-radius: 6px; max-height: 46vh; overflow-y: auto; margin-top: 8px; }
 .blist button { display: block; width: 100%; text-align: left; border: 0; border-bottom: 1px solid var(--line2); border-radius: 0; padding: 5px 10px; background: none; }
 .blist button:hover { background: var(--moss-tint); }

@@ -18,6 +18,8 @@ ROOT = os.path.dirname(HERE)
 sys.path.insert(0, HERE)
 
 import fixture  # noqa: E402
+import test_sync  # noqa: E402
+import tm_core  # noqa: E402
 from test_http import Client, free_port  # noqa: E402
 
 
@@ -72,8 +74,10 @@ def main():
     tree = fixture.build(os.path.join(base, 'tree'))
     extend(tree)
     add_split_season(tree)
+    # 同期の確認用: 2 台に分かれた NAS、退避先の HDD、DeleteFlag 列のある CSV
+    sy = test_sync.build(os.path.join(base, 'sync'))
     port = free_port()
-    env = dict(os.environ, TRAPMATCH_NO_OPEN='1', PYTHONIOENCODING='utf-8')
+    env = dict(os.environ, TRAPMATCH_NO_OPEN='1', PYTHONIOENCODING='utf-8', TRAPMATCH_VOLUMES='T03H05=%s' % sy['bk'])
     proc = subprocess.Popen([sys.executable, os.path.join(ROOT, 'app.py'), '--port', str(port),
                              '--data-dir', os.path.join(base, 'data'), '--no-browser', '--allow-quit'], env=env)
     c = Client(port)
@@ -104,11 +108,16 @@ def main():
             page.goto(url)
             page.wait_for_selector('#modalBox h2')
             check('保存場所と設定' in page.inner_text('#modalBox h2'), '初回は設定の窓が開く')
-            page.click('#modalBox [data-act="addfolder"]')
-            page.click('#modalBox [data-act="addfolder"]')
-            page.click('#modalBox [data-act="addcsv"]')
             rows = page.query_selector_all('#modalBox tr[data-i]')
-            check(len(rows) == 3, '保存場所を 3 つ追加できる')
+            names = [page.input_value('#modalBox tr[data-i="%d"] [data-k="name"]' % i) for i in range(len(rows))]
+            check(names == ['HDD', 'NAS', 'CSV'], 'はじめから HDD、NAS、CSV が登録されている（%s）' % names)
+            nas_default = page.input_value('#modalBox tr[data-i="1"] [data-k="path"]').split('\n')
+            check(len(nas_default) == 2 and 'PRM_N' in nas_default[0] and 'BOSO' in nas_default[1],
+                  'NAS には、2 台のサーバーの場所がはじめから入っている（%s）' % nas_default)
+            check(all(page.is_checked('#modalBox tr[data-i="%d"] [data-k="enabled"]' % i) for i in range(3))
+                  and page.inner_text('#modalBox table.grid th') == '対象', '保存場所ごとに「対象」のチェックがあり、はじめはすべて対象')
+            check(page.input_value('#setBkVol') == 'T03H05' and page.input_value('#setBkDir') == 'DeleteBackup',
+                  '退避先の既定は、HDD「T03H05」の DeleteBackup')
             # フォルダを選ぶ窓
             page.click('#modalBox tr[data-i="0"] [data-act="browse"]')
             page.wait_for_selector('#brPath')
@@ -429,7 +438,8 @@ def main():
             page.click('#modalBox [data-ex="csv"]')
             page.wait_for_function("document.getElementById('exCsv') && document.getElementById('exCsv').textContent.includes('更新後の CSV を書き出しました')", timeout=15000)
             page.click('#modalBox [data-ex="plan"]')
-            page.wait_for_selector('#exPlan .result')
+            page.wait_for_selector('#exSyncOut .result')
+            check('何も変更していません' in page.inner_text('#exSyncOut'), '同期の計画を書き出せる（確認用）')
             page.screenshot(path=os.path.join(out, '12_export.png'))
             txt = page.inner_text('#exCsv')
             check('追加' in txt and 'NA' in txt, '更新後の CSV を書き出せる')
@@ -527,48 +537,109 @@ def main():
             page.keyboard.press('Escape')
             page.wait_for_timeout(200)
 
-            # 14. 元の CSV に行を書き足す（残すと判断した、NAS にあって CSV にない動画）
-            st, pl = c.get('/api/items?season=N250102')
+            # 14. 同期: 2 台に分かれた NAS、Species と DeleteFlag の列、動画のコピーと移動、CSV の更新
+            n_logs = len(logs)
+            st, s0 = c.get('/api/state')
+            conf = s0['config']
+            conf['sources'] = [
+                {'id': 'hdd', 'name': 'HDD', 'type': 'folder', 'paths': [sy['hdd']], 'path': sy['hdd'], 'enabled': True},
+                {'id': 'nas', 'name': 'NAS', 'type': 'folder', 'paths': [sy['nas_y'], sy['nas_z']], 'path': sy['nas_y'], 'enabled': True},
+                {'id': 'csv', 'name': 'CSV', 'type': 'csv', 'path': sy['csv'], 'enabled': True}]
+            conf['settings'].update(exts=['avi', 'mp4'], autoplay=False, add_defaults=dict(tm_core.ADD_ROW_DEFAULTS))
+            c.post('/api/config', conf)
+            page.reload()
+            page.wait_for_selector('#season')
+            page.click('#btnSettings')
+            page.wait_for_selector('#modalBox tr[data-i="1"] textarea')
+            check(page.input_value('#modalBox tr[data-i="1"] [data-k="path"]') == sy['nas_y'] + '\n' + sy['nas_z'],
+                  '設定の窓で、NAS の 2 つの場所が 1 行ずつ出る')
+            page.keyboard.press('Escape')
+            page.fill('#season', test_sync.S)
+            page.click('#btnScan')
+            page.wait_for_function("TM.S.data && TM.S.data.season === '%s'" % test_sync.S, timeout=20000)
+            page.wait_for_selector('.row')
+            page.uncheck('#fMismatch')
+            page.wait_for_timeout(300)
+            head = page.inner_text('#thead')
+            check('Species' in head and 'DeleteFlag' in head, '一覧に Species と DeleteFlag の列が出る')
+            check(sy['nas_z'] in page.get_attribute('#thead .src >> nth=1', 'title'), 'NAS の見出しの補足に、この Season があったサーバーが出る')
+            rowtext = page.evaluate("[...document.querySelectorAll('.row')].map(r => r.innerText.replace(/\\s+/g, ' '))")
+            r9 = [x for x in rowtext if 'IMG_0009' in x]
+            check(bool(r9) and 'Add' in r9[0] and 'FALSE' in r9[0], 'Species が Add の行と、DeleteFlag が出る（%s）' % r9)
+            codes = page.evaluate("Object.fromEntries(TM.S.rows.filter(r => TM.S.data.stations[r.st] === 'BSN0001').map(r => [r.stem, [r.sp, r.df]]))")
+            check(codes['IMG_0001'] == [4, 1] and codes['IMG_0008'] == [1, 1] and codes['IMG_0009'] == [2, 1] and codes['IMG_0004'] == [0, 0],
+                  'Species は NA、Add、Others の区分、DeleteFlag は TRUE か FALSE で届く（%s）' % codes)
+            check(any('Others' in x for x in rowtext), 'そのほかの種名は Others と出る')
+            st, pl = c.get('/api/items?season=' + test_sync.S)
             byname = {(pl['stations'][a[1]], a[2]): a[0] for a in pl['items']}
-            c.post('/api/decide', {'season': 'N250102', 'decision': 'keep',
-                                   'ids': [byname[('BSN0003', 'IMG_0002')], byname[('BSN0004', 'IMG_0001')]]})
+            ST1 = test_sync.ST
+            dec = lambda d, names: c.post('/api/decide', {'season': test_sync.S, 'decision': d,   # noqa: E731
+                                                         'ids': [byname[n if isinstance(n, tuple) else (ST1, n)] for n in names]})
+            dec('keep', ['IMG_0002', 'IMG_0003', 'IMG_0004', 'IMG_0007', 'IMG_0009', ('BSN0002', 'IMG_0001')])
+            dec('delete', ['IMG_0005', 'IMG_0006', 'IMG_0008', 'IMG_0010'])
+            c.post('/api/field', {'season': test_sync.S, 'id': byname[(ST1, 'IMG_0007')], 'field': 'pick', 'value': 'hdd:IMG_0007.AVI'})
             page.reload()
             page.wait_for_selector('.row', timeout=10000)
-            csv_before = open(tree['csv'], 'rb').read()
+            files_before = test_sync.tree_hashes(sy['hdd'], sy['nas_y'], sy['nas_z'])
+            csv_before = open(sy['csv'], 'rb').read()
             check(page.inner_text('#btnExport') == '書き出しと実行', '上のボタンは「書き出しと実行」')
             page.click('#btnExport')
-            page.wait_for_selector('#exAddBox [data-ex="csvadd"]')
-            box = page.inner_text('#exAddBox')
-            check('NAS にあって CSV に行がないもの' in box and tree['csv'] in box and page.inner_text('#exAddN') == '1 本',
-                  '書き出しの窓に、CSV に行を追加する対象の本数が出る')
-            check('1 本は、NAS にないので対象外' in box, 'NAS にない動画は対象外と知らせる')
-            check(page.inner_text('#exAddBox [data-ex="csvadd"]') == 'CSV に 1 行を追加する', '実行のボタンに行数が出る')
-            page.click('#exAddBox [data-ex="csvadd"]')
-            page.wait_for_selector('#exAddConfirm')
-            check('末尾に、1 行を書き足します' in page.inner_text('#exAddConfirm') and open(tree['csv'], 'rb').read() == csv_before,
-                  '実行の前に確認が出て、まだ CSV は変わらない')
-            page.screenshot(path=os.path.join(out, '17_csv_add_confirm.png'), full_page=True)
-            page.click('[data-ex="csvadd-cancel"]')
+            page.wait_for_selector('#exSyncBox [data-ex="sync"]')
+            box = page.inner_text('#exSyncBox')
+            backup = os.path.join(sy['bk'], 'DeleteBackup')
+            check('行を足す 2 本（残す 1、削除する 1）' in page.inner_text('#syCsvN') and 'DeleteFlag を TRUE にする 3 本（4 行）' in box,
+                  '同期の欄に、CSV に行う変更の件数が出る（%s）' % page.inner_text('#syCsvN'))
+            check('NAS へ 2 本' in page.inner_text('#syCopyN') and 'HDD へ 2 本' in page.inner_text('#syCopyN'), 'コピーの本数が、コピー先ごとに出る')
+            check('HDD から 2 本' in page.inner_text('#syMoveN') and 'NAS から 4 本' in page.inner_text('#syMoveN') and backup in box,
+                  '退避先へ移す本数と、退避先の場所が出る')
+            check('まだ判断していない動画の行も足す' in box and not page.is_checked('#syUndecided'), '未判断の動画の行は、選んだときだけ足す')
+            page.click('#exSyncBox [data-ex="sync"]')
+            page.wait_for_selector('#exSyncConfirm')
+            ctext = page.inner_text('#exSyncConfirm')
+            check('2 行を足し、4 行の DeleteFlag を TRUE にします' in ctext and '動画 4 本をコピーします' in ctext
+                  and '動画 6 本を、退避先' in ctext, '実行の前に、行う内容の確認が出る')
+            check(test_sync.tree_hashes(sy['hdd'], sy['nas_y'], sy['nas_z']) == files_before
+                  and open(sy['csv'], 'rb').read() == csv_before and not os.path.exists(backup), '確認の段階では、まだ何も変わらない')
+            page.screenshot(path=os.path.join(out, '17_sync_confirm.png'), full_page=True)
+            page.click('[data-ex="sync-cancel"]')
             page.wait_for_timeout(300)
-            check(page.locator('#exAddConfirm').count() == 0 and open(tree['csv'], 'rb').read() == csv_before, '「やめる」で何もしない')
-            page.click('#exAddBox [data-ex="csvadd"]')
-            page.click('[data-ex="csvadd-go"]')
-            page.wait_for_selector('#exAddOut .result', timeout=20000)
-            page.wait_for_function("document.getElementById('exAddN') && document.getElementById('exAddN').textContent === '0 本'")
-            outt = page.inner_text('#exAddOut')
-            check('CSV に行を書き足しました' in outt and '対象 1 本のうち、1 行を書き足しました' in outt
-                  and '1 行すべてが動画の行として読めることを確かめました' in outt and '書き込む前の CSV の控え' in outt
-                  and '書き足した行の記録' in outt, '書き足しの結果、控え、記録が出る')
-            csv_after = open(tree['csv'], 'rb').read()
-            added_text = csv_after[len(csv_before):].decode('utf-8')
-            check(csv_after.startswith(csv_before) and added_text == 'N250102,BSN0003,IMG_0002.AVI,2026/01/05 06:07:08,New,from N250102\r\n',
-                  '元の CSV の末尾に 1 行だけが足され、すでにあった内容は変わらない（%r）' % added_text)
-            check(page.is_disabled('#exAddBox [data-ex="csvadd"]'), '書き足したあとは、対象が 0 本になりボタンが押せない')
-            page.screenshot(path=os.path.join(out, '18_csv_add_done.png'), full_page=True)
+            check(page.locator('#exSyncConfirm').count() == 0 and not os.path.exists(backup), '「やめる」で何もしない')
+            page.click('#exSyncBox [data-ex="sync"]')
+            page.click('[data-ex="sync-go"]')
+            page.wait_for_selector('#exSyncOut .result', timeout=30000)
+            page.wait_for_function("document.getElementById('syCopyN') && document.getElementById('syCopyN').textContent === '0 本'")
+            outt = page.inner_text('#exSyncOut')
+            check('同期が終わりました' in outt and 'コピー 4 本、退避先へ移動 6 本' in outt
+                  and '2 行を足し（うち DeleteFlag が TRUE のもの 1 行）、4 行の DeleteFlag を TRUE にしました' in outt
+                  and 'そろったことを確かめました' in outt and '同期の記録' in outt and '書き込む前の CSV の控え' in outt,
+                  '同期の結果、記録、控えが出る')
+            Z = lambda n: os.path.join(sy['nas_z'], test_sync.S, ST1, n)       # noqa: E731
+            B = lambda n: os.path.join(backup, test_sync.S, ST1, n)            # noqa: E731
+            check(os.path.isfile(Z('IMG_0002.AVI')) and not os.path.exists(Z('IMG_0005.AVI'))
+                  and open(B('IMG_0005.AVI'), 'rb').read() == test_sync.body('e')
+                  and open(Z('IMG_0007.AVI'), 'rb').read() == test_sync.body('g', 5000),
+                  '残す動画はコピーされ、削除する動画は退避先へ移る')
+            lines = open(sy['csv'], encoding='cp932', newline='').read().split('\n')
+            i_del = test_sync.REAL_HEADER.split(',').index('DeleteFlag')
+            flags = sorted(x.split(',')[3] for x in lines if x.startswith(test_sync.S) and x.split(',')[i_del] == 'TRUE')
+            check(flags == ['IMG_0005.AVI', 'IMG_0005.AVI', 'IMG_0006.AVI', 'IMG_0008.AVI', 'IMG_0010.AVI'],
+                  'CSV の DeleteFlag が TRUE になり、行は消えない（%s）' % flags)
+            page.screenshot(path=os.path.join(out, '18_sync_done.png'), full_page=True)
             page.keyboard.press('Escape')
-            page.wait_for_timeout(500)
-            got = page.evaluate("TM.S.rows.filter(r => r.stem === 'IMG_0002' && TM.S.data.stations[r.st] === 'BSN0003').map(r => [r.mask, r.dec])")
-            check(got == [[6, 'k']], '一覧にも、CSV に行が付いたことが出る（%s）' % got)
+            page.wait_for_timeout(600)
+            page.uncheck('#fMismatch')
+            page.fill('#fSearch', 'IMG_0005')
+            page.wait_for_timeout(400)
+            rowtext = page.evaluate("[...document.querySelectorAll('.row')].map(r => r.innerText.replace(/\\s+/g, ' '))")
+            check(len(rowtext) == 1 and '削除済み' in rowtext[0] and 'TRUE' in rowtext[0], '削除した動画は「削除済み」と出る（%s）' % rowtext)
+            page.fill('#fSearch', '')
+            page.check('#fMismatch')
+            page.wait_for_timeout(400)
+            left = page.evaluate("TM.S.view.map(i => TM.S.rows[i]).filter(r => !TM.S.ctx.get(r.id)).map(r => r.stem)")
+            check(sorted(left) == ['IMG_0009', 'IMG_0011'], '不一致として残るのは、CSV にしかない動画と未判断の動画だけ（%s）' % left)
+            page.screenshot(path=os.path.join(out, '19_after_sync.png'))
+            # この節の試験用の動画は再生できないデータなので、読み込みの失敗は数えない
+            logs[n_logs:] = [ln for ln in logs[n_logs:] if 'Failed to load resource' not in ln and not ln.startswith('http ')]
             for ln in logs:
                 print('console', ln)
             check(not [ln for ln in logs if 'pageerror' in ln or ln.startswith('error')], 'ブラウザのエラーがない')

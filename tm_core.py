@@ -18,7 +18,7 @@ from datetime import datetime
 import tm_csv
 import tm_media
 
-VERSION = '0.4.0'
+VERSION = '0.5.0'
 
 # 状態のビット
 F_MISSING = 1    # 欠け（一部の保存場所にしかない）
@@ -28,11 +28,55 @@ F_DUP = 8        # 場所内の重複
 F_EXTDIFF = 16   # 拡張子違い（保存場所のあいだで拡張子が異なる）
 F_CSVEXT = 32    # CSV の拡張子が実ファイルと違う（読み込み時に計算）
 F_ZERO = 64      # サイズ 0 のファイルがある
+F_DELETED = 128  # 削除済み（CSV の行の DeleteFlag がすべて TRUE で、どのフォルダにも動画がない）。不一致ではない
 F_NEEDS = F_MISSING | F_CSVONLY | F_SIZE | F_DUP | F_ZERO   # 判断が必要な状態
+
+# CSV の Species 列の区分（1 本の動画に行が複数あれば、区分を足し合わせる）
+SP_NA, SP_ADD, SP_OTHERS = 1, 2, 4
+# CSV の DeleteFlag 列の区分
+DF_FALSE, DF_TRUE, DF_OTHER = 1, 2, 4
+
+
+def species_code(value):
+    """Species の値を、NA（空欄を含む）、Add、それ以外（種名）に分ける。"""
+    v = (value or '').strip().casefold()
+    if v in ('', 'na'):
+        return SP_NA
+    return SP_ADD if v == 'add' else SP_OTHERS
+
+
+def delflag_code(value):
+    """DeleteFlag の値を、TRUE、FALSE、それ以外（空欄や NA）に分ける。"""
+    v = (value or '').strip().casefold()
+    if v in ('true', 't', '1', 'yes'):
+        return DF_TRUE
+    return DF_FALSE if v in ('false', 'f', '0', 'no') else DF_OTHER
+
+
+def csv_tags(cj, csv_meta):
+    """動画の CSV の行から、(Species の区分, DeleteFlag の区分) を返す。列がなければ 0。
+
+    0.4.0 以前の走査結果には区分の記録がないので、記録してある行（3 行まで）から求める。
+    """
+    if not cj:
+        return 0, 0
+    if 'sp' in cj:
+        return cj.get('sp', 0), cj.get('df', 0)
+    cols = [h.strip().casefold() for h in (csv_meta or {}).get('header', [])]
+    i_sp = cols.index('species') if 'species' in cols else -1
+    i_df = cols.index('deleteflag') if 'deleteflag' in cols else -1
+    sp = df = 0
+    for r in cj.get('rows') or []:
+        if 0 <= i_sp < len(r):
+            sp |= species_code(r[i_sp])
+        if 0 <= i_df < len(r):
+            df |= delflag_code(r[i_df])
+    return sp, df
 
 STATE_LABELS = [
     (F_MISSING, '欠け'), (F_CSVONLY, 'CSV のみ'), (F_SIZE, 'サイズ違い'), (F_DUP, '場所内の重複'),
     (F_EXTDIFF, '拡張子違い'), (F_CSVEXT, 'CSV の拡張子違い'), (F_ZERO, 'サイズ 0'),
+    (F_DELETED, '削除済み'),
 ]
 DECISION_LABELS = {'': '未判断', 'keep': '残す', 'delete': '削除する', 'except': '例外として残す'}
 DECISIONS = ('', 'keep', 'delete', 'except')
@@ -58,8 +102,8 @@ DEFAULT_SETTINGS = {
     'embedded_tz': 'asis',   # 'asis': 記録されたままの時刻 / 'utc': UTC とみなして PC の時刻帯に直す
     # CSV に足す行の DateTime の取得元
     #   'embedded':       動画に埋め込まれた撮影日時のみ（なければ NA）
-    #   'embedded_mtime': 埋め込まれた撮影日時、なければファイルの更新日時
-    'dt_source': 'embedded',
+    #   'embedded_mtime': 埋め込まれた撮影日時、なければファイルの更新日時（既定。NA にはしない）
+    'dt_source': 'embedded_mtime',
     'add_defaults': dict(ADD_ROW_DEFAULTS),   # CSV に足す行の、列ごとの既定値
     # CSV にしかない動画（どの保存場所にも動画がない）を「残す」と判断した行に付ける印。
     # mark_cols の列名を順に CSV の見出しと照らし、最初に見つかった列に書く。mark_text が空なら付けない。
@@ -70,9 +114,22 @@ DEFAULT_SETTINGS = {
     'season_prefix': True,
     # 「CSV に行を追加する」で、動画があることを確かめる保存場所。auto は、名前に NAS を含む保存場所
     'csv_add_source': 'auto',
+    # 「削除する」と判断した動画の移動先（退避先）。HDD をボリューム名で探し、その直下のフォルダに入れる。
+    # backup_volume には、ボリューム名の代わりに場所（E:\\ など）も書ける
+    'backup_volume': 'T03H05',
+    'backup_folder': 'DeleteBackup',
     'ext_ref': 'auto',       # CSV の拡張子をそろえる基準の保存場所（'auto' は優先順）
     'ffmpeg': '',
 }
+
+# 初めて起動したときに登録しておく保存場所。NAS は 2 台のサーバーに分かれているので、場所を 2 つ持つ
+# （Season はどちらか一方にある。1 回の走査で両方を探す）。HDD と CSV の場所は、利用者が入力する。
+NAS_DEFAULT_PATHS = ['Y:\\PRM_N', 'Z:\\BOSO\\MOVIE\\PRM_N']
+DEFAULT_SOURCES = [
+    {'id': 'hdd', 'name': 'HDD', 'type': 'folder', 'paths': []},
+    {'id': 'nas', 'name': 'NAS', 'type': 'folder', 'paths': list(NAS_DEFAULT_PATHS)},
+    {'id': 'csv', 'name': 'CSV', 'type': 'csv', 'path': ''},
+]
 
 # CSV の File 列にあっても照合の対象にしない拡張子
 NON_VIDEO_EXTS = {
@@ -196,6 +253,66 @@ def format_dt(dt, fmt):
 
 # ---------------------------------------------------------------- 設定と保存先
 
+CFG_VERSION = 5     # 設定の形の版（0.5.0 で、保存場所が場所を複数持てるようになった）
+
+
+def int_or(v, default):
+    try:
+        return int(v)
+    except (TypeError, ValueError):
+        return default
+
+
+def clean_path(p):
+    p = str(p or '').strip().strip('"')
+    if re.match(r'^[A-Za-z]:$', p):
+        p += '\\'       # 「E:」だけだと Windows では別の意味になるため、ドライブの直下にする
+    if p:
+        p = os.path.normpath(p)    # Windows では E:/PRM_N を E:\PRM_N にそろえる
+    return p
+
+
+def _same_path(a, b):
+    return a.replace('/', '\\').rstrip('\\').casefold() == b.replace('/', '\\').rstrip('\\').casefold()
+
+
+def migrate_nas_paths(sources):
+    """NAS の場所が既定の 1 つ目（Y:\\PRM_N）だけの設定に、2 つ目（Z:\\BOSO\\MOVIE\\PRM_N）を足す。
+
+    2 つ目がすでにどこかの保存場所に登録されていれば、何もしない。
+    """
+    first, second = NAS_DEFAULT_PATHS
+    if any(_same_path(p, second) for s in sources for p in s.get('paths', [])):
+        return
+    for s in sources:
+        if s['type'] == 'folder' and len(s.get('paths', [])) == 1 and _same_path(s['paths'][0], first):
+            s['paths'].append(second)
+            return
+
+
+def roots(src):
+    """フォルダ型の保存場所の場所（1 つとは限らない）。"""
+    if src.get('paths'):
+        return list(src['paths'])
+    return [src['path']] if src.get('path') else []
+
+
+def root_of(src, f):
+    """ファイルの情報から、そのファイルがある保存場所の場所を返す（0.4.0 以前の走査結果は、最初の場所）。"""
+    ps = roots(src)
+    i = f[5] if len(f) > 5 else 0
+    return ps[i] if 0 <= i < len(ps) else (ps[0] if ps else '')
+
+
+def source_brief(s):
+    """走査結果に記録する保存場所の情報。"""
+    d = {'id': s['id'], 'name': s['name'], 'type': s['type'], 'path': s['path'],
+         'readonly': s.get('readonly', False)}
+    if s['type'] == 'folder':
+        d['paths'] = roots(s)
+    return d
+
+
 class Store(object):
     def __init__(self, data_dir):
         self.data_dir = os.path.abspath(data_dir)
@@ -206,7 +323,8 @@ class Store(object):
         self.cfg = self._load()
 
     def _load(self):
-        cfg = self.normalize({})          # 既定の設定（組み込みの値とは別の写しを持つ）
+        # 設定がまだないとき: 既定の保存場所（HDD、NAS、CSV）を登録した状態から始める
+        cfg = self.normalize({'sources': DEFAULT_SOURCES, 'settings': {'cfg_version': CFG_VERSION}})
         if os.path.isfile(self.cfg_path):
             try:
                 with open(self.cfg_path, 'r', encoding='utf-8') as f:
@@ -230,18 +348,33 @@ class Store(object):
             if not re.match(r'^[A-Za-z0-9_]{1,24}$', sid) or sid in seen:
                 sid = 's' + uuid.uuid4().hex[:8]
             seen.add(sid)
-            path = str(s.get('path') or '').strip().strip('"')
-            if re.match(r'^[A-Za-z]:$', path):
-                path += '\\'      # 「E:」だけだと Windows では別の意味になるため、ドライブの直下にする
-            if path:
-                path = os.path.normpath(path)   # Windows では E:/PRM_N を E:\PRM_N にそろえる
+            # フォルダ型は、場所を複数持てる（NAS が 2 台のサーバーに分かれている場合など）。
+            # paths のリストか、path に 1 行 1 つで書く。path には最初の場所を入れておく
+            raw_paths = str(s.get('path') or '').split('\n')
+            if isinstance(s.get('paths'), list) and len(raw_paths) == 1 and (
+                    'path' not in s or clean_path(raw_paths[0]) == clean_path((s['paths'] or [''])[0])):
+                raw_paths = s['paths']      # path が書き換えられていれば（複数行を含む）、path のほうを使う
+            paths = []
+            for x in raw_paths:
+                x = clean_path(x)
+                if x and not any(os.path.normcase(x) == os.path.normcase(y) for y in paths):
+                    paths.append(x)
+            if typ == 'csv':
+                paths = paths[:1]
             name = str(s.get('name') or '').strip() or ('CSV' if typ == 'csv' else 'フォルダ')
-            out['sources'].append({
-                'id': sid, 'name': name[:40], 'type': typ, 'path': path,
+            src = {
+                'id': sid, 'name': name[:40], 'type': typ, 'path': paths[0] if paths else '',
                 'enabled': bool(s.get('enabled', True)), 'readonly': bool(s.get('readonly', False)),
-            })
+            }
+            if typ == 'folder':
+                src['paths'] = paths[:8]
+            out['sources'].append(src)
         st = raw.get('settings') or {}
         o = out['settings']
+        if int_or(st.get('cfg_version'), 0) < 5:
+            # 0.4.0 以前に保存された設定: NAS の場所が Y:\PRM_N だけなら、もう 1 台のサーバーの場所を足す
+            migrate_nas_paths(out['sources'])
+        o['cfg_version'] = CFG_VERSION
         for k in ('ignore_ext', 'auto_next', 'autoplay'):
             if k in st:
                 o[k] = bool(st[k])
@@ -282,6 +415,14 @@ class Store(object):
                 if x and len(x) <= 100 and not any(x.casefold() == y.casefold() for y in names):
                     names.append(x)
             o['mark_cols'] = names[:10]
+        if isinstance(st.get('backup_volume'), str):
+            v = st['backup_volume'].strip().strip('"')
+            if len(v) <= 260 and not any(c in v for c in '\r\n\x00'):
+                o['backup_volume'] = v
+        if isinstance(st.get('backup_folder'), str):
+            v = st['backup_folder'].strip().strip('"').strip('\\/')
+            if v and len(v) <= 100 and not re.search(r'[\\/:*?"<>|\r\n\x00]', v) and v not in ('.', '..'):
+                o['backup_folder'] = v
         if isinstance(st.get('ext_ref'), str) and st['ext_ref']:
             o['ext_ref'] = st['ext_ref']
         if isinstance(st.get('ffmpeg'), str):
@@ -414,6 +555,7 @@ class Job(object):
         self.result = None
         self.error = None
         self.started = time.time()
+        self.cancel = False          # 中止の求め（動画のコピーや移動の途中で止めるとき）
         self._lock = threading.Lock()
 
     def update(self, **kw):
@@ -425,7 +567,7 @@ class Job(object):
         with self._lock:
             return {'id': self.id, 'kind': self.kind, 'season': self.season, 'state': self.state,
                     'phase': self.phase, 'done': self.done, 'total': self.total,
-                    'result': self.result, 'error': self.error,
+                    'result': self.result, 'error': self.error, 'cancel': self.cancel,
                     'elapsed': round(time.time() - self.started, 1)}
 
 
@@ -467,22 +609,24 @@ def list_seasons(cfg):
     Season 名を先頭だけで照合する設定のときは、N250102_P01 と N250102_P02 を N250102 の 1 つにまとめる。
     """
     by_prefix = bool(cfg['settings'].get('season_prefix', True))
+    backup = cfg['settings'].get('backup_folder', '').casefold()     # 退避先のフォルダは Season ではない
     names = {}
     errors = []
     for s in cfg['sources']:
-        if s['type'] != 'folder' or not s.get('enabled', True) or not s.get('path'):
+        if s['type'] != 'folder' or not s.get('enabled', True):
             continue
-        try:
-            with os.scandir(s['path']) as it:
-                for e in it:
-                    try:
-                        if e.is_dir() and not skip_dir(e.name):
-                            key = season_key(e.name, by_prefix)
-                            names.setdefault(key.casefold(), key)
-                    except OSError:
-                        continue
-        except OSError as err:
-            errors.append('%s: %s' % (s['name'], err.strerror or err))
+        for root in roots(s):
+            try:
+                with os.scandir(root) as it:
+                    for e in it:
+                        try:
+                            if e.is_dir() and not skip_dir(e.name) and e.name.casefold() != backup:
+                                key = season_key(e.name, by_prefix)
+                                names.setdefault(key.casefold(), key)
+                        except OSError:
+                            continue
+            except OSError as err:
+                errors.append('%s（%s）: %s' % (s['name'], root, err.strerror or err))
     out = sorted(names.values(), key=natural_key, reverse=True)
     return out, errors
 
@@ -552,20 +696,24 @@ def season_key(name, by_prefix=True):
 
 
 def season_dirs(src, season, by_prefix=True):
-    """保存場所の直下にある、その Season のフォルダの名前（自然な順）。
+    """保存場所の直下にある、その Season のフォルダ。(場所の番号, フォルダ名) を、場所の順、名前の自然な順で返す。
 
     Season 名の後ろに文字が付いたフォルダ（N250102_P01 など）が複数あれば、すべて返す。
+    保存場所が場所を複数持つとき（NAS が 2 台に分かれているなど）は、すべての場所を探す。
     """
     cf = season_key(season, by_prefix).casefold()
     out = []
-    with os.scandir(src['path']) as it:
-        for e in it:
-            try:
-                if e.is_dir() and not skip_dir(e.name) and season_key(e.name, by_prefix).casefold() == cf:
-                    out.append(e.name)
-            except OSError:
-                continue
-    out.sort(key=natural_key)
+    for ri, root in enumerate(roots(src)):
+        names = []
+        with os.scandir(root) as it:
+            for e in it:
+                try:
+                    if e.is_dir() and not skip_dir(e.name) and season_key(e.name, by_prefix).casefold() == cf:
+                        names.append(e.name)
+                except OSError:
+                    continue
+        names.sort(key=natural_key)
+        out.extend((ri, n) for n in names)
     return out
 
 
@@ -581,7 +729,8 @@ def compute_flags(files, cj, nfold, mask, full_mask):
     flags = 0
     folder_mask = mask & ((1 << nfold) - 1)
     if folder_mask == 0:
-        flags |= F_CSVONLY
+        # CSV の行の DeleteFlag がすべて TRUE なら、削除した動画の記録であり、不一致ではない
+        flags |= F_DELETED if (cj and cj.get('df') == DF_TRUE) else F_CSVONLY
     elif mask != full_mask:
         flags |= F_MISSING
     by_ext = {}
@@ -618,11 +767,15 @@ def current_sources(cfg, season):
     return folders, csvs
 
 
+def _source_places(s):
+    return roots(s) if s['type'] == 'folder' else [s['path']]
+
+
 def sources_changed(cfg, meta):
     """走査のあとに、保存場所の登録（どれを使うか、その場所）が変わったか。"""
     folders, csvs = current_sources(cfg, meta['season'])
-    now = [(s['id'], s['type'], s['path']) for s in folders + csvs]
-    then = [(s['id'], s['type'], s['path']) for s in meta['sources']]
+    now = [(s['id'], s['type'], _source_places(s)) for s in folders + csvs]
+    then = [(s['id'], s['type'], _source_places(s)) for s in meta['sources']]
     return now != then
 
 
@@ -669,9 +822,12 @@ def run_scan(store, season, job, csv_only=False):
     if len(used) < 2:
         raise ValueError('照合には保存場所が 2 つ以上必要です。設定で保存場所を登録してください。')
     for s in folders:
-        if not csv_only and not os.path.isdir(s['path']):
-            raise ValueError('保存場所「%s」のフォルダが見つかりません: %s\n'
-                             '接続を確かめるか、設定で「使う」を外してください。' % (s['name'], s['path']))
+        for root in ([] if csv_only else roots(s)):
+            # 場所が複数あるときも、すべてに接続できることを求める（つながっていない場所にある動画を、
+            # 「ない」と見誤らないため）
+            if not os.path.isdir(root):
+                raise ValueError('保存場所「%s」のフォルダが見つかりません: %s\n'
+                                 '接続を確かめるか、設定で「対象」のチェックを外してください。' % (s['name'], root))
     for s in csvs:
         if not os.path.isfile(s['path']):
             raise ValueError('保存場所「%s」の CSV が見つかりません: %s' % (s['name'], s['path']))
@@ -682,7 +838,7 @@ def run_scan(store, season, job, csv_only=False):
     # station_dirs: 保存場所ごとの、Station（小文字にそろえた名前）-> [Season フォルダ名, Station フォルダ名]
     # station_multi: 保存場所ごとの、複数の Season フォルダにある Station の数
     info = {'missing_season': [], 'nontarget': {}, 'exceptions': [], 'files': {}, 'stations': {},
-            'season_dirs': {}, 'station_dirs': {}, 'station_multi': {}}
+            'season_dirs': {}, 'season_roots': {}, 'station_dirs': {}, 'station_multi': {}}
     tasks = []
     if csv_only:
         # フォルダの情報は、前回の走査の記録をそのまま使う
@@ -696,23 +852,26 @@ def run_scan(store, season, job, csv_only=False):
         info['files'][s['id']] = 0
         info['stations'][s['id']] = 0
         info['station_dirs'][s['id']] = {}
-        dirs = season_dirs(s, season, by_prefix)
-        info['season_dirs'][s['id']] = dirs
-        if not dirs:
+        src_roots = roots(s)
+        pairs = season_dirs(s, season, by_prefix)
+        info['season_dirs'][s['id']] = [name for _ri, name in pairs]
+        # season_roots: (場所の番号, フォルダ名)。場所が複数ある保存場所で、Season がどこにあるかを示す
+        info['season_roots'][s['id']] = [[ri, name] for ri, name in pairs]
+        if not pairs:
             info['missing_season'].append(s['id'])
             continue
         if spelling is None:
-            spelling = season_key(dirs[0], by_prefix)      # フォルダの実際の綴り（大文字小文字、全角と半角）
+            spelling = season_key(pairs[0][1], by_prefix)   # フォルダの実際の綴り（大文字小文字、全角と半角）
         seen_in = {}
-        for dname in dirs:
-            with os.scandir(os.path.join(s['path'], dname)) as it:
+        for ri, dname in pairs:
+            with os.scandir(os.path.join(src_roots[ri], dname)) as it:
                 for e in it:
                     try:
                         if e.is_dir():
                             if not skip_dir(e.name):
-                                tasks.append((s, e.name, e.path, dname))
-                                info['station_dirs'][s['id']].setdefault(e.name.casefold(), [dname, e.name])
-                                seen_in.setdefault(e.name.casefold(), set()).add(dname)
+                                tasks.append((s, e.name, e.path, dname, ri))
+                                info['station_dirs'][s['id']].setdefault(e.name.casefold(), [dname, e.name, ri])
+                                seen_in.setdefault(e.name.casefold(), set()).add((ri, dname))
                         elif ext_of(e.name).lower() in exts:
                             info['exceptions'].append(
                                 {'src': s['id'], 'path': e.path, 'kind': 'season', 'count': 1})
@@ -757,7 +916,7 @@ def run_scan(store, season, job, csv_only=False):
     if tasks:
         with ThreadPoolExecutor(max_workers=8) as ex:
             for n, (t, res, err) in enumerate(ex.map(work, tasks), 1):
-                s, stname, spath, dname = t
+                s, stname, spath, dname, ri = t
                 if err is not None:
                     info['exceptions'].append(
                         {'src': s['id'], 'path': spath, 'kind': 'error', 'count': 0,
@@ -769,7 +928,7 @@ def run_scan(store, season, job, csv_only=False):
                     for name, size, mtime in videos:
                         key, stem, _ext = make_key(stname, name, ignore_ext, exts)
                         it = get_item(key, stname, stem)
-                        it['files'].setdefault(s['id'], []).append([name, size, mtime, stname, dname])
+                        it['files'].setdefault(s['id'], []).append([name, size, mtime, stname, dname, ri])
                         it['mask'] |= 1 << bit[s['id']]
                     for sd in subdirs:
                         c = count_videos_below(sd, exts)
@@ -801,6 +960,8 @@ def run_scan(store, season, job, csv_only=False):
         season_names = {}
         cols_cf = [h.strip().casefold() for h in data['header']]
         i_sub = cols_cf.index('season_sub_folder') if 'season_sub_folder' in cols_cf else -1
+        i_species = cols_cf.index('species') if 'species' in cols_cf else -1
+        i_delflag = cols_cf.index('deleteflag') if 'deleteflag' in cols_cf else -1
         station_sub = {}
         station_season = {}
         for fields in data['rows']:
@@ -828,9 +989,14 @@ def run_scan(store, season, job, csv_only=False):
                 if prev != sub:
                     station_sub[station.casefold()] = ''
             if it['csv'] is None:
-                it['csv'] = {'n': 0, 'file': fname, 'ext': ext, 'dt': dt, 'rows': [], 'extn': {}}
+                # sp, df: この動画のすべての行の、Species と DeleteFlag の区分
+                it['csv'] = {'n': 0, 'file': fname, 'ext': ext, 'dt': dt, 'rows': [], 'extn': {}, 'sp': 0, 'df': 0}
             cj = it['csv']
             cj['n'] += 1
+            if 0 <= i_species < len(fields):
+                cj['sp'] |= species_code(fields[i_species])
+            if 0 <= i_delflag < len(fields):
+                cj['df'] |= delflag_code(fields[i_delflag])
             cj['extn'][ext.lower()] = cj['extn'].get(ext.lower(), 0) + 1
             if not cj['dt'] and dt:
                 cj['dt'] = dt
@@ -851,6 +1017,7 @@ def run_scan(store, season, job, csv_only=False):
             # CSV に足す行の Season 列に使う綴り（この Season の行がすべて同じ綴りのときだけ）
             'season_name': list(season_names)[0] if len(season_names) == 1 else '',
             'i_sub': i_sub, 'station_sub': {k: v for k, v in station_sub.items() if v},
+            'i_species': i_species, 'i_delflag': i_delflag,
             # Season 列の綴りが 1 つでないときに使う、Station ごとの綴り（その Station の行がすべて同じときだけ）
             'station_season': ({k: v for k, v in station_season.items() if v} if len(season_names) > 1 else {}),
         }
@@ -921,8 +1088,7 @@ def run_scan(store, season, job, csv_only=False):
             set_meta(con, next_id=next_id, info=info, csv=csv_meta, csv_read_at=now_text())
         else:
             set_meta(con, season=season, scanned_at=now_text(), version=VERSION, next_id=next_id,
-                     sources=[{'id': s['id'], 'name': s['name'], 'type': s['type'], 'path': s['path'],
-                               'readonly': s.get('readonly', False)} for s in used],
+                     sources=[source_brief(s) for s in used],
                      ignore_ext=ignore_ext, exts=sorted(exts), info=info, csv=csv_meta,
                      season_prefix=by_prefix, csv_read_at='')
             set_meta(con, inherited_from=inherited_from)      # 引き継ぎの知らせは、次に走査するまで出す
@@ -1039,6 +1205,7 @@ def load_payload(store, season):
     try:
         meta = get_meta(con)
         used = meta['sources']
+        csv_meta0 = meta.get('csv')
         stations = []
         st_index = {}
         out = []
@@ -1058,8 +1225,9 @@ def load_payload(store, season):
                 si = len(stations)
                 st_index[r[1]] = si
                 stations.append(r[1])
+            sp, df = csv_tags(cj, csv_meta0)
             out.append([r[0], si, r[2], r[3], r[4] | csvext_flag(files, cj, used, ext_ref, r[9] or ''),
-                        _DEC_CODE.get(r[7] or '', ''), r[8] or '', cells])
+                        _DEC_CODE.get(r[7] or '', ''), r[8] or '', cells, sp, df])
         gone = con.execute('SELECT COUNT(*) FROM gone').fetchone()[0]
     finally:
         con.close()
@@ -1067,9 +1235,11 @@ def load_payload(store, season):
     return {
         'season': meta.get('season', season), 'scanned_at': meta.get('scanned_at', ''),
         'sources': [{'id': s['id'], 'name': s['name'], 'type': s['type'], 'path': s['path'],
-                     'readonly': s.get('readonly', False),
+                     'paths': _source_places(s), 'readonly': s.get('readonly', False),
                      # この Season のフォルダ名（N250102_P01 と N250102_P02 のように複数のことがある）
-                     'dirs': (meta.get('info', {}).get('season_dirs') or {}).get(s['id'], [])} for s in used],
+                     'dirs': (meta.get('info', {}).get('season_dirs') or {}).get(s['id'], []),
+                     # この Season があった場所（場所を複数持つ保存場所で、どのサーバーにあるかを示す）
+                     'found': season_places(s, meta.get('info', {}))} for s in used],
         'ignore_ext': meta.get('ignore_ext', True), 'exts': meta.get('exts', []),
         # 走査したときに Season 名を先頭だけで照合したか（0.2.0 以前の走査結果は None）
         'season_prefix': meta.get('season_prefix'),
@@ -1080,6 +1250,9 @@ def load_payload(store, season):
                  'nontarget': csv_meta['nontarget'], 'dtfmt': csv_meta['dtfmt'],
                  'malformed': csv_meta.get('malformed', 0),
                  'has_dt': csv_meta['i_dt'] >= 0,
+                 # Species 列と DeleteFlag 列があるか（一覧に区分を出す）
+                 'has_species': any(h.strip().casefold() == 'species' for h in csv_meta['header']),
+                 'has_delflag': any(h.strip().casefold() == 'deleteflag' for h in csv_meta['header']),
                  'fixed_cols': [csv_meta['i_season'], csv_meta['i_station'], csv_meta['i_file']],
                  # CSV に足す行の既定値（列番号 -> 値）。動画ごとに違う値は、動画の詳細のほうで返す
                  'defaults': {str(i): v for i, v in add_row_defaults(csv_meta, cfg['settings'], meta['season']).items()},
@@ -1088,6 +1261,21 @@ def load_payload(store, season):
                 if csv_meta else None),
         'stations': stations, 'items': out, 'gone': gone,
     }
+
+
+def season_places(s, info):
+    """保存場所のうち、この Season のフォルダがあった場所（走査のときの記録から）。"""
+    if s['type'] != 'folder':
+        return []
+    ps = roots(s)
+    pairs = (info.get('season_roots') or {}).get(s['id'])
+    if pairs is None:        # 0.4.0 以前の走査結果: 場所は 1 つ
+        return ps[:1] if (info.get('season_dirs') or {}).get(s['id']) else []
+    out = []
+    for ri, _name in pairs:
+        if 0 <= ri < len(ps) and ps[ri] not in out:
+            out.append(ps[ri])
+    return out
 
 
 def _row_dict(con, item_id):
@@ -1106,7 +1294,7 @@ def _row_dict(con, item_id):
 
 
 def file_path(src, season, f):
-    return os.path.join(src['path'], season_dir_of(f, season), f[3], f[0])
+    return os.path.join(root_of(src, f), season_dir_of(f, season), f[3], f[0])
 
 
 def resolve_file(store, season, item_id, src_id, n=0):
@@ -1128,7 +1316,7 @@ def resolve_file(store, season, item_id, src_id, n=0):
 def ensure_embedded(con, meta, it, offline=()):
     """埋め込みの撮影日時を読んで保存する。読んだあとの it を返す。
 
-    offline は、つながっていない保存場所の id。そこのファイルは読みに行かず、読めなかったものとして扱う。
+    offline は、つながっていない場所（保存場所のフォルダのパス）。そこのファイルは読みに行かず、読めなかったものとして扱う。
     読めなかったファイルがあっても、同じ拡張子で同じサイズのファイル（同じ内容の控え）を別の保存場所で
     読めていれば、その結果で決める。HDD を外していても、NAS に同じ動画があれば調べられる。
     """
@@ -1143,7 +1331,7 @@ def ensure_embedded(con, meta, it, offline=()):
             continue
         for f in it['files'].get(s['id']) or []:
             same = (ext_of(f[0]).lower(), f[1])
-            if s['id'] in offline:
+            if root_of(s, f) in offline:
                 unread.append(same)
                 continue
             try:
@@ -1538,7 +1726,7 @@ def export_result(store, season):
                 for b, s in enumerate(used):
                     present = bool(it['mask'] >> b & 1)
                     pat.append('%s:%s' % (s['name'], 'あり' if present else 'なし'))
-                    row += _source_values(it, s, meta['season'])
+                    row += _source_values(it, s, meta['season'], meta.get('csv'))
                 flags = it['flags'] | csvext_flag(it['files'], it['csv'], used, ext_ref, it['pick'])
                 row += [' '.join(pat), _state_text(flags), DECISION_LABELS.get(it['decision'], ''),
                         it['memo'], it['pick'], it['decided_at']]
@@ -1559,17 +1747,32 @@ _ITEM_COLS = ('id, key, station, stem, mask, flags, files, csv, decision, memo, 
 def _source_columns(s):
     if s['type'] == 'folder':
         return [s['name'] + '_file', s['name'] + '_folder', s['name'] + '_size', s['name'] + '_mtime']
-    return [s['name'] + '_file', s['name'] + '_rows', s['name'] + '_DateTime']
+    return [s['name'] + '_file', s['name'] + '_rows', s['name'] + '_DateTime',
+            s['name'] + '_Species', s['name'] + '_DeleteFlag']
 
 
-def _source_values(it, s, season):
-    """照合結果の一覧の、保存場所ごとの列。_folder は、そのファイルが入っている Season フォルダの名前。"""
+def species_text(code):
+    return '/'.join(t for b, t in ((SP_NA, 'NA'), (SP_ADD, 'Add'), (SP_OTHERS, 'Others')) if code & b)
+
+
+def delflag_text(code):
+    return '/'.join(t for b, t in ((DF_TRUE, 'TRUE'), (DF_FALSE, 'FALSE'), (DF_OTHER, 'NA')) if code & b)
+
+
+def _source_values(it, s, season, csv_meta=None):
+    """照合結果の一覧の、保存場所ごとの列。_folder は、そのファイルが入っている Season フォルダの名前。
+
+    CSV の _Species は NA、Add、Others（そのほかの種名）の区分、_DeleteFlag は TRUE か FALSE。
+    """
     if s['type'] == 'folder':
         fl = it['files'].get(s['id']) or []
         return [' | '.join(x[0] for x in fl), ' | '.join(season_dir_of(x, season) for x in fl),
                 ' | '.join(str(x[1]) for x in fl), ' | '.join(mtime_text(x[2]) for x in fl)]
     cj = it['csv']
-    return [cj['file'], cj['n'], cj['dt']] if cj else ['', '', '']
+    if not cj:
+        return ['', '', '', '', '']
+    sp, df = csv_tags(cj, csv_meta)
+    return [cj['file'], cj['n'], cj['dt'], species_text(sp), delflag_text(df)]
 
 
 def season_counts(con):
@@ -1662,7 +1865,7 @@ def export_all(store, opts=None, job=None):
                     for b, x in enumerate(used):
                         pat.append('%s:%s' % (x['name'], 'あり' if it['mask'] >> b & 1 else 'なし'))
                         at = col_of[(x['type'], x['name'].casefold())]
-                        vals = _source_values(it, x, meta['season'])
+                        vals = _source_values(it, x, meta['season'], meta.get('csv'))
                         cells[at:at + len(vals)] = vals
                     flags = it['flags'] | csvext_flag(it['files'], it['csv'], used, ext_ref, it['pick'])
                     w.writerow([meta['season'], it['station'], it['stem']] + cells +
@@ -1942,12 +2145,17 @@ def csv_add_counts(store, season):
     }
 
 
+def offline_roots(used):
+    """フォルダ型の保存場所の場所のうち、いまつながっていないもの。"""
+    return set(r for s in used if s['type'] == 'folder' for r in roots(s) if not os.path.isdir(r))
+
+
 def _still_there(it, basis, offline, season):
     """基準の保存場所に、走査のときと同じサイズのファイルがいまもあるか。"""
     for s in basis:
-        if s['id'] in offline:
-            continue
         for f in it['files'].get(s['id']) or []:
+            if root_of(s, f) in offline:
+                continue
             try:
                 st = os.stat(file_path(s, season, f))
             except OSError:
@@ -1957,8 +2165,10 @@ def _still_there(it, basis, offline, season):
     return False
 
 
-def backup_csv(store, path, st):
+def backup_csv(store, path, st, force=False):
     """CSV を書き換える前の控えを作る。(控えのパス, 新しく作ったか) を返す。
+
+    force は、すでにある行を書き換えるとき（末尾に足すだけではないとき）。必ず全体を写す。
 
     控えは 1 日に 1 つ。その日の控えがすでにあり、そのあと CSV を変えたのが TrapMatch の書き足しだけなら、
     新しくは作らない（書き足した行は操作の記録に残っていて、控えからの差が分かるため）。
@@ -1968,9 +2178,9 @@ def backup_csv(store, path, st):
     same = os.path.normcase(os.path.abspath(path))
     last = None
     for e in store.operations():
-        if e.get('op') == 'csv_add' and os.path.normcase(os.path.abspath(e.get('csv', ''))) == same:
+        if e.get('op') in ('csv_add', 'csv_rewrite') and os.path.normcase(os.path.abspath(e.get('csv', ''))) == same:
             last = e
-    if last and (last.get('new_size'), last.get('new_mtime')) == (st.st_size, int(st.st_mtime)) \
+    if not force and last and (last.get('new_size'), last.get('new_mtime')) == (st.st_size, int(st.st_mtime)) \
             and last.get('backup_day') == today and last.get('backup') and os.path.isfile(last['backup']):
         return last['backup'], False
     d = store.backup_dir()
@@ -1998,13 +2208,31 @@ def backup_csv(store, path, st):
 
 
 def csv_add_rows(store, season, opts, job):
-    """「残す」と判断した動画のうち、基準の保存場所（NAS）にあって CSV にないものの行を、元の CSV に書き足す。
+    """「残す」と判断した動画のうち、基準の保存場所（NAS）にあって CSV にないものの行を、元の CSV に書き足す。"""
+    return csv_apply(store, season, {}, job)
 
-    行は CSV の末尾に足し、すでにある内容は書き換えない。書く前に控えを作り、書いたあとに CSV を読み直して、
-    足した行が動画の行として読めることを確かめる。次の動画は足さずに件数を返す。
-    - 基準の保存場所に、走査のときと同じサイズのファイルが見つからない動画
+
+def csv_apply(store, season, opts, job):
+    """判断を、元の CSV に反映する。
+
+    opts:
+      basis        'setting'（既定）: 行を足すのは、基準の保存場所（NAS）に動画があるもの
+                   'any': どれかのフォルダ型の保存場所に動画があるもの（現存するすべての動画）
+      decisions    行を足す対象の判断。['keep']（既定）、'delete'、'undecided'（未判断）を並べる
+      flag_delete  「削除する」と判断した動画の行の DeleteFlag を TRUE にする（足す行も TRUE にする）
+      mark         CSV にしかない動画を「残す」と判断した行に、印（csvのみ）を付ける
+
+    行を足すだけのときは、CSV の末尾に書き足す（すでにある内容は書き換えない）。
+    すでにある行を変えるとき（DeleteFlag、印）は、控えを必ず作り、新しい CSV を別の名前で書いて、
+    元の CSV と 1 レコードずつ見比べてから置き換える。どちらも、書いたあとに CSV を読み直して確かめる。
+    次の動画の行は足さずに件数を返す。
+    - 保存場所に、走査のときと同じサイズのファイルが見つからない動画
     - 撮影日時が必要なのに、動画を読めなかった動画
     """
+    basis_mode = opts.get('basis', 'setting')
+    decisions = set('' if d == 'undecided' else d for d in (opts.get('decisions') or ['keep']))
+    flag_delete = bool(opts.get('flag_delete'))
+    do_mark = bool(opts.get('mark'))
     cfg = store.config()
     settings = cfg['settings']
     con = store.connect(season)
@@ -2018,21 +2246,25 @@ def csv_add_rows(store, season, opts, job):
     if sources_changed(cfg, meta):
         raise ValueError('保存場所の登録が、走査のあとに変わっています。「走査」をやり直してから実行してください。')
     used = meta['sources']
-    basis = add_basis_sources(used, settings)
+    if basis_mode == 'any':
+        basis = [s for s in used if s['type'] == 'folder']
+    else:
+        basis = add_basis_sources(used, settings)
     if not basis:
         raise ValueError('動画があることを確かめる保存場所が決まっていません。'
                          '名前に NAS を含む保存場所がないので、保存場所を選んでください。')
     path = csv_meta['path']
     if not os.path.isfile(path):
         raise ValueError('CSV が見つかりません: %s' % path)
-    offline = set(s['id'] for s in used if s['type'] == 'folder' and not os.path.isdir(s['path']))
-    if all(s['id'] in offline for s in basis):
+    offline = offline_roots(used)
+    if all(r in offline for s in basis for r in roots(s)):
         raise ValueError('保存場所「%s」に接続できません（%s）。接続を確かめてください。'
-                         % ('、'.join(s['name'] for s in basis), '、'.join(s['path'] for s in basis)))
+                         % ('、'.join(s['name'] for s in basis), '、'.join(r for s in basis for r in roots(s))))
 
     # 1. CSV が走査のあとに変わっていれば、読み直してから対象を決める。
     #    0.2.0 以前の走査結果には、Station ごとの Season_sub_folder の記録がないので、そのときも読み直す
-    refreshed = csv_changed(csv_meta) or 'station_sub' not in csv_meta
+    #    0.4.0 以前の走査結果には、DeleteFlag の区分の記録がないので、そのときも読み直す
+    refreshed = csv_changed(csv_meta) or 'station_sub' not in csv_meta or 'i_delflag' not in csv_meta
     if refreshed:
         run_scan(store, season, job, csv_only=True)
 
@@ -2044,10 +2276,32 @@ def csv_add_rows(store, season, opts, job):
         header = csv_meta['header']
         cols = {h.strip().casefold(): i for i, h in reversed(list(enumerate(header)))}
         i_dt = csv_meta['i_dt']
+        i_delflag = csv_meta.get('i_delflag', -1)
+        i_mark = mark_column(csv_meta, settings) if do_mark else -1
+        mark_text = settings.get('mark_text', '')
         targets = []
         elsewhere = 0
+        sets = {}            # 照合キー -> [(列番号, 値)]: DeleteFlag を TRUE にする動画
+        mark_keys = set()    # 印を付ける動画
+        changed_items = {}   # 照合キー -> (Station, ファイル名): すでにある行を変える動画
+        n_no_delflag = 0
         for it in _iter_items(con):
-            if it['decision'] != 'keep' or it['csv']:
+            cj = it['csv']
+            if cj:
+                if it['decision'] == 'delete' and flag_delete:
+                    if i_delflag < 0:
+                        n_no_delflag += 1
+                    elif cj.get('df') != DF_TRUE:
+                        sets[it['key']] = [(i_delflag, 'TRUE')]
+                        changed_items[it['key']] = (it['station'], cj['file'])
+                elif it['decision'] == 'keep' and i_mark >= 0 and mark_text and not any(it['files'].values()):
+                    # すでに印が付いていると分かる行（記録してある行がすべて）は、書き換えの対象にしない
+                    known = [r[i_mark] if i_mark < len(r) else '' for r in cj.get('rows') or []]
+                    if not (cj['n'] <= len(known) and all(tm_csv.add_mark(v, mark_text) is None for v in known)):
+                        mark_keys.add(it['key'])
+                        changed_items[it['key']] = (it['station'], cj['file'])
+                continue
+            if it['decision'] not in decisions:
                 continue
             if any(it['files'].get(s['id']) for s in basis):
                 targets.append(it)
@@ -2058,7 +2312,7 @@ def csv_add_rows(store, season, opts, job):
         job.update(phase='動画を確かめ中', done=0, total=len(targets))
         rows = []
         added = []
-        n_changed = n_unreadable = n_emb = n_mtime = n_na = 0
+        n_changed = n_unreadable = n_emb = n_mtime = n_na = n_added_true = 0
         for n, it in enumerate(targets, 1):
             if n % 20 == 0:
                 con.commit()
@@ -2079,6 +2333,12 @@ def csv_add_rows(store, season, opts, job):
                 n_mtime += 1
             elif origin is not None:
                 n_na += 1
+            if it['decision'] == 'delete' and flag_delete:
+                if i_delflag >= 0:
+                    fields[i_delflag] = 'TRUE'      # 削除と判断した動画の行は、DeleteFlag を TRUE にして足す
+                    n_added_true += 1
+                else:
+                    n_no_delflag += 1
             rows.append(fields)
             added.append((it['key'], it['station'], it['stem']))
         con.commit()
@@ -2086,25 +2346,35 @@ def csv_add_rows(store, season, opts, job):
         con.close()
 
     res = {
+        # flag_items: DeleteFlag を TRUE に書き換える動画、flagged: 書き換えた行数、
+        # added_true: DeleteFlag を TRUE にして足した行数、no_delflag: 列がなくて TRUE にできなかった動画
+        'flag_items': len(sets), 'flagged': 0, 'added_true': 0, 'no_delflag': n_no_delflag,
+        'mark_items': len(mark_keys), 'marked': 0, 'rewritten': False, 'record_changes': '',
         'added': 0, 'path': path, 'targets': len(targets), 'elsewhere': elsewhere,
         'changed': n_changed, 'unreadable': n_unreadable,
         'added_embedded': n_emb, 'added_mtime': n_mtime, 'added_na': n_na, 'minute_only': minute_only,
         'basis': [s['name'] for s in basis], 'refreshed': refreshed,
-        'offline': [s['name'] for s in used if s['id'] in offline],
+        'offline': [s['name'] for s in used if s['type'] == 'folder' and any(r in offline for r in roots(s))],
         'backup': '', 'backup_new': False, 'record': '', 'verified': 0, 'unverified': [], 'refresh_error': '',
     }
-    if not rows:
+    if not rows and not sets and not mark_keys:
         return res
 
     # 3. 書ける内容かを先に確かめ、控えを作ってから書き足す
     try:
         tm_csv.rows_text(csv_meta, rows).encode(tm_csv.text_encoding(csv_meta['encoding']))
+        mark_text.encode(tm_csv.text_encoding(csv_meta['encoding']))
     except UnicodeEncodeError as e:
         raise ValueError('追加する行に、CSV の文字コード（%s）で表せない文字があります: %r'
                          % (csv_meta['encoding'], e.object[e.start:e.end]))
     changed_msg = 'CSV が、読み込んだあとにほかのプログラムで変更されました。CSV は変更していません。もう一度実行してください。'
     if csv_changed(csv_meta):
         raise ValueError(changed_msg)
+    if sets or mark_keys:
+        # すでにある行を変える: 新しい CSV を別の名前で書き、元と見比べてから置き換える
+        w = _csv_rewrite(store, meta, settings, rows, sets, mark_keys, i_mark, changed_items, res, job, changed_msg)
+        res['added_true'] = n_added_true
+        return _csv_after_write(store, season, meta, rows, added, sets, w, res, job)
     job.update(phase='CSV の控えを作成中', done=0, total=0)
     backup, backup_new = backup_csv(store, path, os.stat(path))
     job.update(phase='CSV に書き足し中', done=0, total=0)
@@ -2117,174 +2387,152 @@ def csv_add_rows(store, season, opts, job):
             'CSV は書き足す前の状態です。ほかのアプリで CSV を開いていないか確かめてください。' if e.restored else
             'CSV の末尾に書きかけの行が残っている可能性があります。末尾を確かめてください（控え: %s）。' % backup)))
     res.update({'added': w['added'], 'old_size': w['old_size'], 'new_size': w['new_size'],
-                'backup': backup, 'backup_new': backup_new})
+                'backup': backup, 'backup_new': backup_new, 'added_true': n_added_true})
+    w['op'] = 'csv_add'
+    return _csv_after_write(store, season, meta, rows, added, sets, w, res, job)
 
-    # 4. 操作の記録と、足した行の控え。ここから先で失敗しても、CSV への書き足しは済んでいる
-    entry = {'at': now_text(), 'op': 'csv_add', 'version': VERSION, 'season': meta['season'], 'csv': path,
-             'old_size': w['old_size'], 'old_mtime': csv_meta['mtime'],
-             'new_size': w['new_size'], 'new_mtime': w['new_mtime'], 'rows': w['added'],
-             'backup': backup, 'backup_day': datetime.now().strftime('%Y-%m-%d'), 'record': ''}
+
+def _csv_rewrite(store, meta, settings, rows, sets, mark_keys, i_mark, changed_items, res, job, changed_msg):
+    """すでにある行を変える書き換え。新しい CSV を別の名前で書き、元と見比べてから置き換える。
+
+    置き換えるまでは、元の CSV に触れない。途中で失敗したときは、元の CSV はそのまま。
+    """
+    csv_meta = meta['csv']
+    path = csv_meta['path']
+    ignore_ext = meta.get('ignore_ext', True)
+    exts = set(meta.get('exts') or [])
+    i_season, i_station, i_file = csv_meta['i_season'], csv_meta['i_station'], csv_meta['i_file']
+    i_delflag = csv_meta.get('i_delflag', -1)
+    need = max(i_season, i_station, i_file)
+    match = season_matcher(meta)
+    mark_text = settings.get('mark_text', '')
+
+    def keyfunc(station, filefield):
+        fname = basename_any(filefield.strip())
+        if not station.strip() or not fname:
+            return None, '', ''
+        return make_key(station, fname, ignore_ext, exts)
+
+    def allowed(fields):
+        # 見比べのときに、その行で変えてよい列
+        if len(fields) <= need or not match(fields[i_season].strip()):
+            return ()
+        key = keyfunc(fields[i_station], fields[i_file])[0]
+        ok = set()
+        if key in sets:
+            ok.add(i_delflag)
+        if key in mark_keys:
+            ok.add(i_mark)
+        return ok
+
+    def prog(pos, size):
+        job.update(done=int(100.0 * pos / max(1, size)))
+
+    job.update(phase='CSV の控えを作成中', done=0, total=0)
+    backup, backup_new = backup_csv(store, path, os.stat(path), force=True)
+    tmp = path + '.trapmatch-new'
+    try:
+        job.update(phase='新しい CSV を作成中', done=0, total=100)
+        w = tm_csv.write_updated(path, tmp, csv_meta, meta['season'], keyfunc, set(), {}, rows, None, prog,
+                                 (i_mark, mark_text, mark_keys) if mark_keys else None, match, sets)
+        job.update(phase='書き換えた内容を確かめ中', done=0, total=100)
+        cmp = tm_csv.compare_rewrite(path, tmp, csv_meta, allowed, prog)
+        problems = []
+        if cmp['records'] != w['records']:
+            problems.append('レコードの数が合いません')
+        if cmp['added'] != [list(r) for r in rows]:
+            problems.append('末尾に足した行が、足すはずの行と違います')
+        if len(cmp['changed']) != w['set'] + w['marked']:
+            problems.append('書き換えた行の数が合いません')
+        for _n, i, old, new, _fields in cmp['changed']:
+            if i == i_delflag and new != 'TRUE':
+                problems.append('DeleteFlag が TRUE になっていない行があります')
+            if i == i_mark and i != i_delflag and new != tm_csv.add_mark(old, mark_text):
+                problems.append('印の付き方が違う行があります')
+        if problems:
+            raise ValueError('書き換えた CSV を元の CSV と見比べたところ、想定と違いました（%s）。'
+                             'CSV は変更していません。' % '、'.join(sorted(set(problems))))
+        if csv_changed(csv_meta):
+            raise ValueError(changed_msg)
+        try:
+            os.replace(tmp, path)
+        except OSError as e:
+            raise ValueError('CSV を置き換えられませんでした（%s）。CSV は変更していません。'
+                             'ほかのアプリで CSV を開いていないか確かめてください。' % (e.strerror or e))
+    except BaseException:
+        for p in (tmp, tmp + '.part'):
+            try:
+                if os.path.exists(p):
+                    os.remove(p)
+            except OSError:
+                pass
+        raise
+    st = os.stat(path)
+    res.update({'added': w['added'], 'old_size': csv_meta['size'], 'new_size': st.st_size,
+                'backup': backup, 'backup_new': backup_new, 'rewritten': True,
+                'flagged': w['set'], 'marked': w['marked']})
+    # 書き換えた行の記録（どの動画の、どの列を、何から何に変えたか）
     try:
         base = os.path.splitext(os.path.basename(path))[0]
-        record = os.path.join(store.export_dir(meta['season']), '%s_added_%s.csv' % (base, stamp()))
-        with open(record, 'w', encoding=csv_meta['encoding'], newline='') as f:
-            f.write(tm_csv.rows_text(csv_meta, [header] + rows))
-        res['record'] = entry['record'] = record
-    except (OSError, UnicodeError) as e:
+        rec = os.path.join(store.export_dir(meta['season']), '%s_changes_%s.csv' % (base, stamp()))
+        header = csv_meta['header']
+        with open(rec, 'w', encoding='utf-8-sig', newline='') as f:
+            wr = csv.writer(f)
+            wr.writerow(['Record', 'Station', 'File', 'Column', 'Old', 'New'])
+            for n, i, old, new, fields in cmp['changed']:
+                wr.writerow([n, fields[i_station] if i_station < len(fields) else '',
+                             fields[i_file] if i_file < len(fields) else '',
+                             header[i] if i < len(header) else i + 1, old, new])
+        res['record_changes'] = rec
+    except OSError as e:
         res['record_error'] = '%s' % e
+    return {'op': 'csv_rewrite', 'added': w['added'], 'old_size': csv_meta['size'], 'new_size': st.st_size,
+            'new_mtime': int(st.st_mtime), 'flagged': w['set'], 'marked': w['marked']}
+
+
+def _csv_after_write(store, season, meta, rows, added, sets, w, res, job):
+    """CSV を書いたあとの後始末: 操作の記録、足した行の控え、読み直しての確認。
+
+    ここから先で失敗しても、CSV への書き込みは済んでいるので、結果は必ず返す。
+    """
+    csv_meta = meta['csv']
+    path = csv_meta['path']
+    entry = {'at': now_text(), 'op': w['op'], 'version': VERSION, 'season': meta['season'], 'csv': path,
+             'old_size': w['old_size'], 'old_mtime': csv_meta['mtime'],
+             'new_size': w['new_size'], 'new_mtime': w['new_mtime'], 'rows': w['added'],
+             'flagged': w.get('flagged', 0), 'marked': w.get('marked', 0),
+             'backup': res['backup'], 'backup_day': datetime.now().strftime('%Y-%m-%d'), 'record': '',
+             'record_changes': res.get('record_changes', '')}
+    if rows:
+        try:
+            base = os.path.splitext(os.path.basename(path))[0]
+            record = os.path.join(store.export_dir(meta['season']), '%s_added_%s.csv' % (base, stamp()))
+            with open(record, 'w', encoding=csv_meta['encoding'], newline='') as f:
+                f.write(tm_csv.rows_text(csv_meta, [csv_meta['header']] + rows))
+            res['record'] = entry['record'] = record
+        except (OSError, UnicodeError) as e:
+            res['record_error'] = '%s' % e
     try:
         store.log_operation(entry)
     except OSError as e:
         res['log_error'] = '%s' % e
 
-    # 5. CSV を読み直して、足した行が動画の行として読めることを確かめる
+    # CSV を読み直して、足した行が動画の行として読めること、DeleteFlag が TRUE になったことを確かめる
     try:
         run_scan(store, season, job, csv_only=True)
         con = store.connect(season)
         try:
-            have = set(r[0] for r in con.execute("SELECT key FROM items WHERE csv != ''"))
+            have = {}
+            for key, cj in con.execute("SELECT key, csv FROM items WHERE csv != ''"):
+                have[key] = json.loads(cj).get('df', 0) if key in sets else 0
         finally:
             con.close()
         res['verified'] = sum(1 for k, _s, _f in added if k in have)
         res['unverified'] = ['%s / %s' % (s, f) for k, s, f in added if k not in have][:10]
-    except Exception as e:  # noqa: BLE001  書き足しは済んでいるので、結果は返す
+        res['flag_verified'] = sum(1 for k in sets if have.get(k) == DF_TRUE)
+    except Exception as e:  # noqa: BLE001  書き込みは済んでいるので、結果は返す
         res['refresh_error'] = '%s' % e
     return res
-
-
-def quarantine_root(src):
-    """退避フォルダの場所。親フォルダと同じ階層の「<親フォルダ名>_removed」。
-
-    親フォルダがドライブや共有フォルダの直下そのもの（E:\\ や \\\\NAS\\share）のときは、
-    同じ階層に作れないので、その中の _removed とする。
-    """
-    p = src['path'].rstrip('\\/')
-    drive, tail = ntpath.splitdrive(p)
-    if not tail.strip('\\/'):
-        return (p or src['path'].rstrip('\\/')) + os.sep + '_removed'
-    return p + '_removed'
-
-
-def export_plan(store, season):
-    """判断から導かれる作業の一覧（確認用。このアプリは実行しない）。"""
-    cfg = store.config()
-    ext_ref = cfg['settings'].get('ext_ref', 'auto')
-    con = store.connect(season)
-    try:
-        meta = get_meta(con)
-        used = meta['sources']
-        folders = [s for s in used if s['type'] == 'folder']
-        ssn = meta['season']
-        rows = []
-        summary = {'copy': {}, 'quarantine': {}, 'csv_add': 0, 'csv_remove': 0, 'csv_ext': 0,
-                   'csv_mark': 0, 'manual': 0, 'undecided': 0}
-        i_mark = mark_column(meta.get('csv'), cfg['settings'])
-        info = meta.get('info') or {}
-        sdirs = info.get('season_dirs') or {}
-        stdirs = info.get('station_dirs') or {}
-
-        def copy_to(s, it, f):
-            """コピー先のパスと、確かめてほしいことがあるときの注記。
-
-            コピー先にその Station のフォルダがあれば、そこへ入れる。なければ、コピー先の Season フォルダ
-            （1 つならそれ、複数ならコピー元と同じ名前のもの）の下に Station のフォルダを作る形にする。
-            """
-            known = (stdirs.get(s['id']) or {}).get(it['station'].casefold())
-            if known:
-                return os.path.join(s['path'], known[0], known[1], f[0]), ''
-            dirs = sdirs.get(s['id']) or []
-            from_dir = season_dir_of(f, ssn)
-            if len(dirs) == 1:
-                return os.path.join(s['path'], dirs[0], it['station'], f[0]), ''
-            if not dirs:
-                return os.path.join(s['path'], from_dir, it['station'], f[0]), ''
-            same = [d for d in dirs if d.casefold() == from_dir.casefold()]
-            if same:
-                return os.path.join(s['path'], same[0], it['station'], f[0]), ''
-            return (os.path.join(s['path'], dirs[0], it['station'], f[0]),
-                    'コピー先に Season フォルダが複数あります（%s）。入れるフォルダを確かめてください' % '、'.join(dirs))
-
-        for it in _iter_items(con):
-            flags = it['flags']
-            cj = it['csv']
-            if flags & F_NEEDS and not it['decision']:
-                summary['undecided'] += 1
-            if cj and it['decision'] != 'delete' and csvext_rows(it['files'], cj, used, ext_ref, it['pick']):
-                summary['csv_ext'] += 1
-                rows.append(['CSV の拡張子を更新', it['station'], it['stem'], cj['file'],
-                             ref_file(it['files'], used, ext_ref, it['pick'])[1][0], '', ''])
-            if it['decision'] == 'keep':
-                if not any(it['files'].values()):
-                    if cj and i_mark >= 0:
-                        # CSV にしかない動画を残す: 行はそのまま残し、印を付ける
-                        rows.append(['CSV の行に印を付ける', it['station'], it['stem'], cj['file'], '', '',
-                                     '%s 列に「%s」（%d 行）。動画はどの保存場所にもありません'
-                                     % (meta['csv']['header'][i_mark], cfg['settings']['mark_text'], cj['n'])])
-                        summary['csv_mark'] += 1
-                    else:
-                        rows.append(['手作業で確認', it['station'], it['stem'], '', '', '',
-                                     '動画がどの保存場所にもありません'])
-                        summary['manual'] += 1
-                    continue
-                pick = picked_file(it['files'], used, it['pick'])
-                if flags & (F_SIZE | F_DUP) and pick is None:
-                    rows.append(['手作業で確認', it['station'], it['stem'], '', '', '',
-                                 '正とするファイルが選ばれていません'])
-                    summary['manual'] += 1
-                    continue
-                src, f = pick if pick else ref_file(it['files'], used, 'auto')
-                for s in folders:
-                    fl = it['files'].get(s['id']) or []
-                    note = '参照のみの保存場所（手作業）' if s.get('readonly') else ''
-                    dst, check = copy_to(s, it, f)
-                    cnote = '。'.join(x for x in (note, check) if x)
-                    if not fl:
-                        rows.append(['コピー', it['station'], it['stem'], file_path(src, ssn, f), dst, f[1], cnote])
-                        c = summary['copy'].setdefault(s['name'], [0, 0])
-                        c[0] += 1
-                        c[1] += f[1]
-                    elif pick is not None:
-                        for g in fl:
-                            if s['id'] == src['id'] and g is f:
-                                continue
-                            same = ext_of(g[0]).lower() == ext_of(f[0]).lower()
-                            if (same and g[1] != f[1]) or (s['id'] == src['id']):
-                                q = os.path.join(quarantine_root(s), season_dir_of(g, ssn), g[3], g[0])
-                                rows.append(['退避', it['station'], it['stem'], file_path(s, ssn, g), q, g[1], note])
-                                c = summary['quarantine'].setdefault(s['name'], [0, 0])
-                                c[0] += 1
-                                c[1] += g[1]
-                                if same and s['id'] != src['id']:
-                                    # 置き換え: 退避したファイルと同じフォルダへ入れる
-                                    rdst = os.path.join(s['path'], season_dir_of(g, ssn), g[3], f[0])
-                                    rows.append(['コピー', it['station'], it['stem'], file_path(src, ssn, f), rdst, f[1], note])
-                                    c = summary['copy'].setdefault(s['name'], [0, 0])
-                                    c[0] += 1
-                                    c[1] += f[1]
-                if not cj and any(s['type'] == 'csv' for s in used):
-                    rows.append(['CSV に行を追加', it['station'], it['stem'], '',
-                                 ref_file(it['files'], used, ext_ref, it['pick'])[1][0], '', ''])
-                    summary['csv_add'] += 1
-            elif it['decision'] == 'delete':
-                for s in folders:
-                    note = '参照のみの保存場所（手作業）' if s.get('readonly') else ''
-                    for g in it['files'].get(s['id']) or []:
-                        q = os.path.join(quarantine_root(s), season_dir_of(g, ssn), g[3], g[0])
-                        rows.append(['退避', it['station'], it['stem'], file_path(s, ssn, g), q, g[1], note])
-                        c = summary['quarantine'].setdefault(s['name'], [0, 0])
-                        c[0] += 1
-                        c[1] += g[1]
-                if cj:
-                    rows.append(['CSV の行を削除', it['station'], it['stem'], cj['file'], '', '', '%d 行' % cj['n']])
-                    summary['csv_remove'] += 1
-        path = os.path.join(store.export_dir(season), '実行計画_%s_%s.csv' % (safe_name(season), stamp()))
-        with open(path, 'w', encoding='utf-8-sig', newline='') as f:
-            w = csv.writer(f)
-            w.writerow(['Action', 'Station', 'File', 'From', 'To', 'Size', 'Note'])
-            w.writerows(rows)
-    finally:
-        con.close()
-    return {'path': path, 'rows': len(rows), 'summary': summary}
 
 
 def dt_check(store, season, job, limit=300):

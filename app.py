@@ -34,6 +34,7 @@ if HERE not in sys.path:
 
 import tm_core  # noqa: E402
 import tm_media  # noqa: E402
+import tm_sync  # noqa: E402
 
 STATIC_DIR = os.path.join(HERE, 'static')
 STATIC_TYPES = {
@@ -498,10 +499,10 @@ def _not_while_scanning(season):
     CSV への書き足し（csv_add）も、CSV を読み直して作業状態を書き直すので同じ扱いにする。
     """
     job = APP.jobs.current()
-    if job is not None and job.state == 'running' and job.kind in ('scan', 'csv_add') \
+    if job is not None and job.state == 'running' and job.kind in ('scan', 'csv_add', 'sync') \
             and job.season.casefold() == season.casefold():
         raise HttpError(409, '走査が終わるまで、判断とメモは変更できません' if job.kind == 'scan'
-                        else 'CSV への書き足しが終わるまで、判断とメモは変更できません')
+                        else '実行中の処理が終わるまで、判断とメモは変更できません')
 
 
 def p_decide(h, q):
@@ -556,7 +557,7 @@ def p_export(h, q):
     if kind == 'result':
         h.send_json(tm_core.export_result(APP.store, season))
     elif kind == 'plan':
-        h.send_json(tm_core.export_plan(APP.store, season))
+        h.send_json(tm_sync.export_plan(APP.store, season))
     elif kind == 'csv_counts':
         h.send_json(tm_core.csv_change_counts(APP.store, season))
     elif kind == 'csv':
@@ -565,6 +566,15 @@ def p_export(h, q):
         h.send_json({'job': job.as_dict()})
     elif kind == 'dtcheck':
         job = APP.jobs.start('dtcheck', season, lambda job: tm_core.dt_check(APP.store, season, job))
+        h.send_json({'job': job.as_dict()})
+    elif kind == 'sync_counts':
+        h.send_json(tm_sync.sync_counts(APP.store, season))
+    elif kind == 'sync':
+        # 動画のコピーと移動、CSV の更新を実行する。画面で内容を確かめて「実行」を押したときだけ受け付ける
+        if body.get('confirm') is not True:
+            raise HttpError(400, '確認が済んでいません')
+        opts = body.get('options') or {}
+        job = APP.jobs.start('sync', season, lambda job: tm_sync.run_sync(APP.store, season, opts, job))
         h.send_json({'job': job.as_dict()})
     elif kind == 'csv_add_counts':
         h.send_json(tm_core.csv_add_counts(APP.store, season))
@@ -583,6 +593,15 @@ def p_export(h, q):
         h.send_json({'job': job.as_dict()})
     else:
         raise HttpError(400, '書き出しの種類が不正です')
+
+
+def p_cancel(h, q):
+    """実行中の処理に、中止を求める（動画のコピーと移動は、いまのファイルの途中で止まる）。"""
+    job = APP.jobs.current()
+    if job is None or job.state != 'running':
+        raise HttpError(409, '実行中の処理がありません')
+    job.cancel = True
+    h.send_json({'job': job.as_dict()})
 
 
 def p_quit(h, q):
@@ -611,6 +630,7 @@ GET_ROUTES = {
 POST_ROUTES = {
     '/api/config': p_config, '/api/scan': p_scan, '/api/decide': p_decide, '/api/field': p_field,
     '/api/open': p_open, '/api/openpath': p_openpath, '/api/export': p_export, '/api/quit': p_quit,
+    '/api/cancel': p_cancel,
 }
 
 

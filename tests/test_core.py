@@ -16,6 +16,7 @@ sys.path.insert(0, HERE)
 
 import fixture  # noqa: E402
 import tm_core  # noqa: E402
+import tm_sync  # noqa: E402
 import tm_csv  # noqa: E402
 import tm_media  # noqa: E402
 
@@ -30,7 +31,8 @@ def tree(tmp_path_factory):
 
 def make_store(tmp_path, tree, **settings):
     store = tm_core.Store(str(tmp_path / 'data'))
-    st = {'exts': ['avi', 'mp4', 'mov', 'webm']}
+    # DateTime の取得元は、試験では「埋め込みのみ」を基本にする（既定は「埋め込み、なければ更新日時」）
+    st = {'exts': ['avi', 'mp4', 'mov', 'webm'], 'dt_source': 'embedded'}
     st.update(settings)
     store.save({'sources': [
         {'id': 'hdd', 'name': 'HDD', 'type': 'folder', 'path': tree['hdd']},
@@ -184,7 +186,7 @@ def test_csv_encodings_and_newlines(tmp_path, enc, eol, final):
 
     res = tm_csv.write_updated(p, dst, data, 'S1', keyfunc, {'a/x'}, {'b/z': 'MP4'},
                                [['S1', 'C', 'new.MP4', 'NA']], str(tmp_path / 'r.csv'))
-    assert res == {'removed': 1, 'ext_updated': 1, 'added': 1, 'records': 3, 'marked': 0, 'mark_kept': 0}
+    assert res == {'removed': 1, 'ext_updated': 1, 'added': 1, 'records': 3, 'marked': 0, 'mark_kept': 0, 'set': 0, 'set_kept': 0}
     out = open(dst, encoding=enc, newline='').read()
     assert out == eol.join(['Season,Station,File,メモ', 'S2,A,y.AVI,猪', 'S1,B,z.MP4,"a,b"', 'S1,C,new.MP4,NA']) + eol
     removed = open(str(tmp_path / 'r.csv'), encoding=enc, newline='').read()
@@ -389,7 +391,9 @@ def test_export_csv_rereads_changed_csv(tree, tmp_path):
 
 def test_export_result_and_plan(tree, tmp_path):
     import csv as _csv
-    store = make_store(tmp_path, tree)
+    bk = tmp_path / 'backup_hdd'
+    bk.mkdir()
+    store = make_store(tmp_path, tree, backup_volume=str(bk))
     scan(store)
     S = fixture.SEASON
     items = by_name(tm_core.load_payload(store, S))
@@ -404,22 +408,33 @@ def test_export_result_and_plan(tree, tmp_path):
     row7 = [x for x in rows if x[2] == 'IMG_0007'][0]
     assert row7[head.index('Status')] == '欠け' and row7[head.index('Decision')] == '残す'
     assert row7[head.index('NAS_file')] == ''
-    plan = tm_core.export_plan(store, S)
+    # 実行計画（同期で行う操作の一覧）。書き出すだけで、何も変更しない
+    plan = tm_sync.export_plan(store, S)
     acts = list(_csv.reader(open(plan['path'], encoding='utf-8-sig', newline='')))[1:]
     by = {}
     for a in acts:
-        by.setdefault(a[2], []).append(a)
+        by.setdefault(os.path.splitext(a[2])[0], []).append(a)
     assert [a[0] for a in by['IMG_0007']] == ['コピー']
     assert by['IMG_0007'][0][4] == os.path.join(tree['nas'], S, 'BSN0001', 'IMG_0007.AVI')
-    assert [a[0] for a in by['IMG_0009']] == ['CSV に行を追加']
-    assert sorted(a[0] for a in by['IMG_0011']) == ['コピー', '退避']        # NAS の小さいほうを退避して入れ替える
-    q = [a for a in by['IMG_0011'] if a[0] == '退避'][0]
-    assert q[3].startswith(tree['nas']) and q[4].startswith(tree['nas'] + '_removed')
-    assert [a[0] for a in by['IMG_0012']] == ['手作業で確認']               # 重複は正とするファイルが未選択
-    assert [a[0] for a in by['IMG_0008']] == ['退避']
-    assert [a[0] for a in by['IMG_0013']] == ['CSV の拡張子を更新']
+    assert 'IMG_0009' not in by                                             # 動画はそろっている（CSV に行を足すだけ）
+    assert sorted(a[0] for a in by['IMG_0011']) == ['コピー', '移動（退避）']  # NAS の小さいほうを退避して入れ替える
+    q = [a for a in by['IMG_0011'] if a[0] == '移動（退避）'][0]
+    backup = os.path.join(str(bk), 'DeleteBackup')
+    assert q[3].startswith(tree['nas']) and q[4] == os.path.join(backup, S, 'BSN0001', 'IMG_0011.AVI')
+    assert [(a[0], a[6]) for a in by['IMG_0012']] == [('行わない', '正とするファイルが選ばれていません')]
+    assert [(a[0], a[4]) for a in by['IMG_0008']] == [('移動（退避）', os.path.join(backup, S, 'BSN0001', 'IMG_0008.MP4'))]
+    assert 'IMG_0013' not in by                                             # 拡張子の更新は、同期では行わない
     sm = plan['summary']
-    assert sm['copy']['NAS'][0] == 2 and sm['quarantine']['NAS'][0] == 2 and sm['csv_add'] == 1 and sm['manual'] == 1
+    assert sm['copy']['NAS'][0] == 2 and sm['move']['NAS'][0] == 2 and sm['skip'] == {'正とするファイルが選ばれていません': 1}
+    assert (plan['csv']['add_keep'], plan['csv']['add_delete'], plan['csv']['flag']) == (1, 1, 0)
+    assert [a[0] for a in by['']] == ['CSV に行を追加（残す）', 'CSV に行を追加（削除する。DeleteFlag は TRUE）']
+    # 退避先の HDD が見つからないときも、一覧は書き出せる（退避先は仮の名前で示す）
+    cfg = store.config()
+    cfg['settings']['backup_volume'] = 'T03H05'
+    store.save(cfg)
+    plan = tm_sync.export_plan(store, S)
+    acts = list(_csv.reader(open(plan['path'], encoding='utf-8-sig', newline='')))[1:]
+    assert [a[4] for a in acts if a[2] == 'IMG_0008.MP4'] == [os.path.join('<T03H05>', 'DeleteBackup', S, 'BSN0001', 'IMG_0008.MP4')]
 
 
 def test_dt_check(tree, tmp_path):
@@ -514,10 +529,7 @@ def test_nas_housekeeping_folders_are_ignored(tree, tmp_path):
 
 def test_drive_root_paths(tmp_path):
     cfg = tm_core.Store.normalize({'sources': [{'type': 'folder', 'path': 'E:'}, {'type': 'folder', 'path': 'F:\\PRM_N\\'}]})
-    assert cfg['sources'][0]['path'] == 'E:\\'
-    assert tm_core.quarantine_root({'path': 'E:\\'}) == 'E:' + os.sep + '_removed'
-    assert tm_core.quarantine_root({'path': 'F:\\PRM_N\\'}) == 'F:\\PRM_N_removed'
-    assert tm_core.quarantine_root({'path': '/data/PRM_N'}) == '/data/PRM_N_removed'
+    assert cfg['sources'][0]['path'] == 'E:\\' and cfg['sources'][0]['paths'] == ['E:\\']
 
 
 def test_csv_path_with_season_placeholder(tree, tmp_path):
@@ -572,7 +584,8 @@ def test_storage_is_never_modified(tree, tmp_path):
     for i in ids:
         tm_core.item_detail(store, S, i)
     tm_core.export_result(store, S)
-    tm_core.export_plan(store, S)
+    tm_sync.export_plan(store, S)
+    tm_sync.sync_counts(store, S)
     tm_core.export_csv(store, S, {}, tm_core.Job('x', S))
     tm_core.dt_check(store, S, tm_core.Job('d', S))
     scan(store)
@@ -657,12 +670,9 @@ def test_pick_is_used_for_csv_file_name(tree, tmp_path):
     res = tm_core.export_csv(store, S, {}, tm_core.Job('x', S))
     text = open(res['path'], encoding='utf-8-sig', newline='').read()
     assert 'N260101,BSN0001,IMG_0012.MP4,2026/01/05 06:14:00,deer,' in text.split('\r\n')
-    import csv as _csv
-    plan = tm_core.export_plan(store, S)
-    acts = [a for a in _csv.reader(open(plan['path'], encoding='utf-8-sig', newline='')) if a[2] == 'IMG_0012']
-    assert sorted(a[0] for a in acts) == ['CSV の拡張子を更新', '退避']
-    assert [a[3] for a in acts if a[0] == '退避'][0].endswith('IMG_0012.AVI')
-    assert [a[4] for a in acts if a[0] == 'CSV の拡張子を更新'] == ['IMG_0012.MP4']
+    # 同じ保存場所にある、正としなかったほう（AVI）は退避先へ移す
+    ops = [o for o in tm_sync.build_plan(store, S)['ops'] if o['stem'] == 'IMG_0012']
+    assert [(o['act'], o['name'], o['why']) for o in ops] == [('move', 'IMG_0012.AVI', '正としなかったファイル')]
 
 
 def test_unreadable_video_is_not_recorded_as_no_date(tree, tmp_path, monkeypatch):
@@ -746,12 +756,6 @@ def test_stray_quote_does_not_swallow_rows(tree, tmp_path):
     dst = str(tmp_path / 'noop.csv')
     tm_csv.write_updated(t['csv'], dst, data, fixture.SEASON, lambda s, f: (None, '', ''), set(), {}, [])
     assert open(dst, 'rb').read() == open(t['csv'], 'rb').read()
-
-
-def test_quarantine_root_for_share_roots():
-    assert tm_core.quarantine_root({'path': '\\\\DS2422\\PRM_N'}) == '\\\\DS2422\\PRM_N' + os.sep + '_removed'
-    assert tm_core.quarantine_root({'path': '\\\\DS2422\\video\\PRM_N'}) == '\\\\DS2422\\video\\PRM_N_removed'
-    assert tm_core.quarantine_root({'path': 'Z:\\BOSO\\MOVIE\\PRM_N'}) == 'Z:\\BOSO\\MOVIE\\PRM_N_removed'
 
 
 def test_apple_double_and_deep_folders(tree, tmp_path):
@@ -941,8 +945,11 @@ def test_dt_profile_is_recomputed_after_rescan(tmp_path):
 def test_dt_source_setting_is_validated(tmp_path):
     cfg = tm_core.Store.normalize({'settings': {'dt_source': 'embedded_mtime'}})
     assert cfg['settings']['dt_source'] == 'embedded_mtime'
-    cfg = tm_core.Store.normalize({'settings': {'dt_source': 'whatever'}})
+    cfg = tm_core.Store.normalize({'settings': {'dt_source': 'embedded'}})
     assert cfg['settings']['dt_source'] == 'embedded'
+    # 既定は「埋め込まれた撮影日時、なければファイルの更新日時」（NA にしない）
+    cfg = tm_core.Store.normalize({'settings': {'dt_source': 'whatever'}})
+    assert cfg['settings']['dt_source'] == 'embedded_mtime' and tm_core.Store.normalize({})['settings']['dt_source'] == 'embedded_mtime'
     assert tm_core.skip_dir('System Volume Information') and tm_core.skip_dir('$RECYCLE.BIN')
     assert not tm_core.skip_dir('N180812')
 
@@ -1148,12 +1155,12 @@ def test_csv_only_kept_rows_are_marked(tmp_path):
     res = tm_core.export_csv(store, S, {'mark': False}, tm_core.Job('x', S))
     assert res['marked'] == 0 and res['mark_items'] == 0
     assert 'csvのみ' not in open(res['path'], encoding='cp932', newline='').read()
-    # 実行計画では「手作業で確認」ではなく、印を付ける作業として出る
-    plan = tm_core.export_plan(store, S)
-    assert plan['summary']['csv_mark'] == 3 and plan['summary']['manual'] == 0
-    rows = [r for r in csv.reader(open(plan['path'], encoding='utf-8-sig', newline='')) if r[1] == 'BSN0546']
-    assert sorted(r[0] for r in rows) == ['CSV の行に印を付ける'] * 3 + ['CSV の行を削除']
-    assert 'Remarks 列に「csvのみ」（2 行）' in [r for r in rows if r[2] == 'IMG_0001'][0][6]
+    # 同期の計画では、印を付ける動画と、DeleteFlag を TRUE にする動画（削除すると判断した行）として数える
+    plan = tm_sync.export_plan(store, S)
+    assert (plan['csv']['mark'], plan['csv']['flag'], plan['csv']['mark_col']) == (3, 1, 'Remarks')
+    rows = [r for r in csv.reader(open(plan['path'], encoding='utf-8-sig', newline='')) if r[0].startswith('CSV')]
+    assert [(r[0], r[6]) for r in rows if '追加' not in r[0]] == [
+        ('CSV の DeleteFlag を TRUE にする', '1 本'), ('CSV の行に印を付ける', '3 本')]
 
 
 def test_mark_is_idempotent_and_configurable(tmp_path):
@@ -1190,7 +1197,7 @@ def test_mark_is_idempotent_and_configurable(tmp_path):
     assert c['mark'] == 3 and c['mark_info'] == {'col': '', 'text': '動画なし', 'cols': ['Note']}
     res = tm_core.export_csv(store, S, {}, tm_core.Job('x', S))
     assert res['marked'] == 0 and res['mark_col'] == '' and open(res['path'], 'rb').read() == data
-    assert tm_core.export_plan(store, S)['summary']['manual'] == 3
+    assert tm_sync.export_plan(store, S)['csv']['mark'] == 0
     # 印を空にすると無効
     cfg['settings'].update(mark_cols=['Remarks'], mark_text='')
     store.save(cfg)

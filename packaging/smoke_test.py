@@ -154,6 +154,28 @@ def main():
               and csv_after.startswith(csv_before) and b',BSN0001,IMG_0008.MP4,' in csv_after[len(csv_before):]
               and open(res['backup'], 'rb').read() == csv_before,
               '元の CSV に行を書き足せる（%s）' % (job.get('error') or res.get('added')))
+        # 同期: 残す動画をコピーし、削除する動画を退避先へ移す（退避先は、ボリューム名の代わりに場所で指定する）
+        bk = os.path.join(base, 'backup_hdd')
+        os.makedirs(bk)
+        conf = get_json(port, '/api/state')[1]['config']
+        conf['settings']['backup_volume'] = bk
+        post_json(port, '/api/config', conf)
+        pl = get_json(port, '/api/items?season=' + S)[1]
+        items = {(pl['stations'][a[1]], a[2]): a for a in pl['items']}
+        post_json(port, '/api/decide', {'season': S, 'ids': [items[('BSN0001', 'IMG_0007')][0]], 'decision': 'keep'})
+        post_json(port, '/api/decide', {'season': S, 'ids': [items[('BSN0001', 'IMG_0014')][0]], 'decision': 'delete'})
+        st, r = post_json(port, '/api/export', {'season': S, 'kind': 'sync', 'confirm': True, 'options': {}})
+        job = wait_job(port)
+        res = job.get('result') or {}
+        moved_to = os.path.join(bk, 'DeleteBackup', S, 'BSN0001', 'IMG_0014.AVI')
+        # コピーは IMG_0007（HDD にだけある）のほか、先に「残す」とした動画の分も含む。移動は HDD と NAS の 2 本
+        check(st == 200 and job['state'] == 'done' and res.get('copied', 0) >= 1
+              and (res.get('moved'), res.get('failed'), res.get('skipped')) == (2, 0, 0)
+              and os.path.isfile(os.path.join(tree['nas'], S, 'BSN0001', 'IMG_0007.AVI')) and os.path.isfile(moved_to)
+              and not os.path.exists(os.path.join(tree['hdd'], S, 'BSN0001', 'IMG_0014.AVI'))
+              and not os.path.exists(os.path.join(tree['nas'], S, 'BSN0001', 'IMG_0014.AVI')),
+              '同期を実行できる（%s）' % (job.get('error') or [res.get(k) for k in ('copied', 'moved', 'failed', 'skipped')]))
+
         # 同じ版をもう一度起動しても、二重には動かない
         again = subprocess.run([exe] + args, env=ENV, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                stderr=subprocess.STDOUT, timeout=120)

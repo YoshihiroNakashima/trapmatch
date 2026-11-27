@@ -316,12 +316,12 @@ def test_embedded_datetime_with_an_offline_copy(tmp_path):
     meta = tm_core.get_meta(con)
     it = tm_core._row_dict(con, by_name(p)[(ST, 'IMG_0031')][0])
     # 同じ内容の控えを NAS で読めた: 「日時なし」と決める
-    tm_core.ensure_embedded(con, meta, it, offline={'hdd'})
+    tm_core.ensure_embedded(con, meta, it, offline={t['hdd']})
     assert it['dt_emb'] == 'NA' and not it['dt_unreadable']
     # NAS の動画が HDD のものとサイズ違い: HDD を読めないあいだは決めない
     it = tm_core._row_dict(con, by_name(p)[(ST, 'IMG_0032')][0])
     it['files']['nas'][0][1] += 1
-    tm_core.ensure_embedded(con, meta, it, offline={'hdd'})
+    tm_core.ensure_embedded(con, meta, it, offline={t['hdd']})
     assert it['dt_emb'] is None and it['dt_unreadable']
     con.close()
 

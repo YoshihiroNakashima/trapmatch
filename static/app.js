@@ -7,7 +7,7 @@
   const esc = (s) => String(s == null ? '' : s).replace(/[&<>"']/g, (c) => ESC[c]);
   const nf = (n) => Number(n || 0).toLocaleString('ja-JP');
 
-  const F = { MISSING: 1, CSVONLY: 2, SIZE: 4, DUP: 8, EXTDIFF: 16, CSVEXT: 32, ZERO: 64 };
+  const F = { MISSING: 1, CSVONLY: 2, SIZE: 4, DUP: 8, EXTDIFF: 16, CSVEXT: 32, ZERO: 64, DELETED: 128 };
   const NEEDS = F.MISSING | F.CSVONLY | F.SIZE | F.DUP | F.ZERO;   // 判断が必要な状態
   const OKBIT = 0x1000;
   // [ビット, 名前, 色の種類, 一覧での短い名前]
@@ -15,13 +15,32 @@
     [F.MISSING, '欠け', 'miss', '欠け'], [F.CSVONLY, 'CSV のみ', 'miss', 'CSV のみ'], [F.SIZE, 'サイズ違い', 'bad', 'サイズ違い'],
     [F.DUP, '場所内の重複', 'bad', '重複'], [F.EXTDIFF, '拡張子違い', 'info', '拡張子'], [F.CSVEXT, 'CSV の拡張子違い', 'info', 'CSV 拡張子'],
     [F.ZERO, 'サイズ 0', 'bad', 'サイズ 0'],
+    // CSV の行の DeleteFlag が TRUE で、どのフォルダにも動画がない（削除した動画の記録。不一致ではない）
+    [F.DELETED, '削除済み', 'info', '削除済み'],
   ];
+  // CSV の Species 列の区分（1: NA、2: Add、4: そのほかの種名）と、DeleteFlag 列の区分（1: FALSE、2: TRUE、4: そのほか）
+  function speciesHtml(code) {
+    if (!code) return '';
+    const p = [];
+    if (code & 1) p.push('<span class="sp na">NA</span>');
+    if (code & 2) p.push('<span class="sp add">Add</span>');
+    if (code & 4) p.push('<span class="sp">Others</span>');
+    return p.join('<span class="sp na">/</span>');
+  }
+  function delflagHtml(code) {
+    if (!code) return '';
+    const p = [];
+    if (code & 2) p.push('<span class="df on">TRUE</span>');
+    if (code & 1) p.push('<span class="df">FALSE</span>');
+    if (code & 4) p.push('<span class="df">NA</span>');
+    return p.join('<span class="df">/</span>');
+  }
   const DEC = { '': '未判断', k: '残す', d: '削除する', e: '例外として残す' };
   const DEC_SHORT = { '': '', k: '残す', d: '削除', e: '例外' };
   const DEC_API = { '': '', k: 'keep', d: 'delete', e: 'except' };
   const DEC_CODE = { '': '', keep: 'k', delete: 'd', except: 'e' };
   const ROW_H = 28;
-  const UI_VERSION = '0.4.0';      // この画面のプログラムの版（tm_core.py の VERSION と同じにする）
+  const UI_VERSION = '0.5.0';      // この画面のプログラムの版（tm_core.py の VERSION と同じにする）
 
   const S = {
     cfg: null, ffmpeg: false, dataDir: '', season: '', data: null, busy: false,
@@ -148,7 +167,7 @@
       if (!j) { $('jobbar').hidden = true; setBusy(false); return; }
       const text = j.phase + (j.total ? `  ${nf(j.done)} / ${nf(j.total)}` : '');
       $('jobText').textContent = text;
-      if (onTick && j.state === 'running') onTick(text);
+      if (onTick && j.state === 'running') onTick(text, j);
       $('jobFill').style.width = j.total ? (100 * j.done / j.total).toFixed(1) + '%' : '0%';
       if (j.state === 'running') { setTimeout(tick, 350); return; }
       $('jobbar').hidden = true;
@@ -181,8 +200,9 @@
       if (st.job.kind === 'scan') { setScanning(true); showEmpty('走査中です。終わると一覧が出ます。'); }
       else loadSeason(st.job.season);
       watchJob((j) => afterJob(j));
-    } else if (!S.cfg.sources.length) {
-      showEmpty('はじめに「保存場所と設定」で、照合する保存場所（HDD、NAS、CSV）を登録してください。');
+    } else if (usableSources() < 2) {
+      // はじめての起動（HDD と CSV の場所がまだ入っていない）
+      showEmpty('はじめに「保存場所と設定」で、照合する保存場所（HDD、NAS、CSV）の場所を入れてください。');
       openSettings();
     } else if (last) {
       $('season').value = last;
@@ -261,7 +281,11 @@
     S.ctx = new Map(); S.nreal = 0;
     S.rows = d.items.map((a) => ({
       id: a[0], st: a[1], stem: a[2], stemL: a[2].toLowerCase(), mask: a[3], flags: a[4], dec: a[5], memo: a[6], cells: a[7],
+      sp: a[8] || 0, df: a[9] || 0,
     }));
+    // CSV に Species 列と DeleteFlag 列があれば、一覧に区分の列を出す
+    S.showSp = !!(d.csv && d.csv.has_species);
+    S.showDf = !!(d.csv && d.csv.has_delflag);
     S.byId = new Map(S.rows.map((r) => [r.id, r]));
     S.view = []; S.cur = -1; S.sel.clear(); S.anchor = -1; S.detail = null; S.undo = null;
     $('btnUndo').disabled = true;
@@ -320,8 +344,9 @@
     const used = cur.sources.filter((s) => s.enabled && s.path);
     const folders = used.filter((s) => s.type === 'folder');
     const csvs = used.filter((s) => s.type === 'csv').slice(0, 1);
-    const now = folders.concat(csvs).map((s) => s.id + '|' + (s.type === 'csv' ? s.path.replace(/\{season\}/gi, d.season) : s.path)).join('\n');
-    const then = d.sources.map((s) => s.id + '|' + s.path).join('\n');
+    const places = (s) => (s.type === 'folder' && s.paths && s.paths.length ? s.paths : [s.path]).join('|');
+    const now = folders.concat(csvs).map((s) => s.id + '|' + (s.type === 'csv' ? s.path.replace(/\{season\}/gi, d.season) : places(s))).join('\n');
+    const then = d.sources.map((s) => s.id + '|' + places(s)).join('\n');
     const extsNow = cur.settings.exts.slice().sort().join(',');
     const prefixChanged = typeof d.season_prefix === 'boolean' && d.season_prefix !== !!cur.settings.season_prefix;
     if (now !== then || cur.settings.ignore_ext !== d.ignore_ext || extsNow !== d.exts.slice().sort().join(',') || prefixChanged) {
@@ -334,15 +359,20 @@
   // ------------------------------------------------------------ 一覧の見出しと絞り込み
   function buildHead() {
     const d = S.data;
-    const cols = `92px minmax(140px, 1.3fr) repeat(${S.nsrc}, 118px) minmax(104px, 170px) 48px minmax(70px, 1fr)`;
-    const minw = 92 + 140 + S.nsrc * 118 + 104 + 48 + 70;
+    const extra = (S.showSp ? ' 66px' : '') + (S.showDf ? ' 74px' : '');
+    const cols = `92px minmax(140px, 1.3fr) repeat(${S.nsrc}, 118px)${extra} minmax(104px, 170px) 48px minmax(70px, 1fr)`;
+    const minw = 92 + 140 + S.nsrc * 118 + (S.showSp ? 66 : 0) + (S.showDf ? 74 : 0) + 104 + 48 + 70;
     document.documentElement.style.setProperty('--cols', cols);
     document.documentElement.style.setProperty('--minw', minw + 'px');
     let h = '<div class="hrow"><div>Station</div><div>ファイル名</div>';
     for (const s of d.sources) {
       const dirs = s.type === 'folder' && s.dirs && s.dirs.length ? '\nSeason フォルダ: ' + s.dirs.join('、') : '';
-      h += `<div class="src" title="${esc(s.path + dirs)}">${esc(s.name)}</div>`;
+      // 場所が複数ある保存場所（NAS が 2 台など）では、この Season があった場所を先に示す
+      const where = s.type === 'folder' && s.found && s.found.length ? s.found.join('\n') : (s.paths || [s.path]).join('\n');
+      h += `<div class="src" title="${esc(where + dirs)}">${esc(s.name)}</div>`;
     }
+    if (S.showSp) h += '<div title="CSV の Species 列。NA、Add、そのほかの種名（Others）のどれか">Species</div>';
+    if (S.showDf) h += '<div title="CSV の DeleteFlag 列">DeleteFlag</div>';
     h += '<div>状態</div><div>判断</div><div>メモ</div></div>';
     $('thead').innerHTML = h;
   }
@@ -534,6 +564,8 @@
     let h = `<div class="${cls}" data-v="${v}"><div class="stn">${esc(S.data.stations[r.st])}</div>` +
       `<div class="fn" title="クリックで再生">${esc(r.stem)}</div>`;
     for (let b = 0; b < S.nsrc; b++) h += cellHtml(r, b);
+    if (S.showSp) h += `<div>${speciesHtml(r.sp)}</div>`;
+    if (S.showDf) h += `<div>${delflagHtml(r.df)}</div>`;
     h += (cx ? `<div title="前後の確認用に表示しています（判断は変えられません）。この動画の状態: ${stateTitle(r.flags)}">${ctxTags(cx)}</div>`
       : `<div title="${stateTitle(r.flags)}">${tagsHtml(r.flags, true)}</div>`) + `<div class="dec ${r.dec}">${DEC_SHORT[r.dec]}</div>` +
       `<div class="memo" title="${esc(r.memo)}">${esc(r.memo)}</div></div>`;
@@ -586,7 +618,7 @@
     $('status').innerHTML =
       `<span>全 <b>${nf(rows.length)}</b> 本</span><span>判断が必要 <b>${nf(needs)}</b> 本</span>` +
       `<span>未判断 <b>${nf(und)}</b> 本</span><span>残す <b>${nf(k)}</b></span><span>削除する <b>${nf(d)}</b></span>` +
-      `<span>例外 <b>${nf(e)}</b></span><span class="right">この版は動画のファイルを変更しません</span>`;
+      `<span>例外 <b>${nf(e)}</b></span><span class="right">動画と CSV を変えるのは「書き出しと実行」の同期だけです</span>`;
   }
 
   // ------------------------------------------------------------ 選択
@@ -876,9 +908,9 @@
     const mk = data.csv && data.csv.mark;
     if (csvInfo && !hasFile && mk && mk.text) {
       h += '<div class="dsec"><h4>CSV にしかない動画</h4><p class="hint">' +
-        (mk.col ? `「残す」と判断すると、更新後の CSV でこの行の ${esc(mk.col)} 列に「<b>${esc(mk.text)}</b>」と書きます（行は残ります）。`
+        (mk.col ? `「残す」と判断すると、同期でこの行の ${esc(mk.col)} 列に「<b>${esc(mk.text)}</b>」と書きます（行は残ります）。`
           : `印を書く列（${esc(mk.cols.join('、') || '指定なし')}）が CSV にないため、「残す」と判断しても「${esc(mk.text)}」の印は付きません。`) +
-        '「削除する」なら行を除き、「例外」と「未判断」では行をそのまま残します。</p></div>';
+        '「削除する」なら、同期で DeleteFlag を TRUE にします（行は消しません）。「例外」と「未判断」では行をそのまま残します。</p></div>';
     }
     if (d.embedded && d.embedded.text) {
       h += '<div class="dsec"><h4>動画の日時</h4><dl class="kv"><dt>埋め込まれた撮影日時</dt><dd>' +
@@ -894,7 +926,7 @@
     if (hasCsvSource && !csvInfo && d.ref && data.csv) {
       const fixed = new Set(data.csv.fixed_cols);
       h += '<div class="dsec"><h4>CSV に足す行</h4>' +
-        `<p class="hint">「残す」と判断すると、Season、Station、File（${esc(d.ref.name)}）を埋めた行を CSV に足せます（「書き出しと実行」から、更新後の CSV の書き出しか、元の CSV への行の追加で）。</p>`;
+        `<p class="hint">「残す」と判断すると、Season、Station、File（${esc(d.ref.name)}）を埋めた行が、「書き出しと実行」の同期で CSV に入ります。</p>`;
       if (data.csv.has_dt && d.fill) h += fillHint(d);
       const defs = d.defaults || data.csv.defaults || {};
       if (Object.keys(defs).length) {
@@ -1233,6 +1265,10 @@
       loadSeason(S.season || j.season);
       if (j.result) toast(`CSV に ${nf(j.result.added)} 行を書き足しました`);
     }
+    if (j.kind === 'sync') {
+      loadSeason(S.season || j.season);
+      if (j.result) toast(`同期が終わりました（コピー ${nf(j.result.copied)} 本、移動 ${nf(j.result.moved)} 本）。「書き出しと実行」に、同期の記録の場所が出ます`);
+    }
   }
   // Season を見分ける名前。先頭の英字 1 文字と数字 6 桁だけを使う設定なら、その後ろを落とす（N250102_P01 -> N250102）
   function seasonKey(name, byPrefix) {
@@ -1249,11 +1285,15 @@
     if (v !== $('season').value) $('season').value = v;
     return v;
   }
+  // 照合に使える保存場所の数（対象にしていて、場所が入っているもの）
+  function usableSources() {
+    return ((S.cfg && S.cfg.sources) || []).filter((x) => x.enabled && x.path).length;
+  }
   async function startScan() {
     // 走査は、いまの設定の Season 名で行う（フォルダ名のまま走査した古い Season も、まとめた名前に移る）
     const season = seasonKey(seasonText(), !!(S.cfg && S.cfg.settings.season_prefix));
     if (!season) { toast('Season を選ぶか入力してください', true); $('season').focus(); return; }
-    if (!S.cfg.sources.length) { openSettings(); return; }
+    if (usableSources() < 2) { toast('照合には、場所を入れた保存場所が 2 つ以上必要です', true); openSettings(); return; }
     await flushSaves();      // 入力中のメモなどを先に保存する
     try {
       await api('/api/scan', { season });
@@ -1305,16 +1345,21 @@
         .map((s) => `<option value="${esc(s.id)}"${st.ext_ref === s.id ? ' selected' : ''}>${esc(s.name)}</option>`).join('');
       let rows = '';
       draft.sources.forEach((s, i) => {
-        rows += `<tr data-i="${i}"><td><input type="checkbox" data-k="enabled"${s.enabled ? ' checked' : ''} title="照合に使う"></td>` +
+        const lines = s.type === 'folder' ? (s.paths && s.paths.length ? s.paths : (s.path ? [s.path] : [])) : [s.path];
+        const pathBox = s.type === 'folder'
+          ? `<textarea data-k="path" rows="${Math.max(1, lines.length)}" spellcheck="false" placeholder="PRM_N に当たる親フォルダ（例: E:\\PRM_N）。サーバーが 2 台に分かれているときは、1 行に 1 つずつ">${esc(lines.join('\n'))}</textarea>` +
+            '<button data-act="browse" title="選んだフォルダに入れ替える">選ぶ</button><button data-act="browseadd" title="選んだフォルダを、場所としてもう 1 つ足す">足す</button>'
+          : `<input type="text" data-k="path" value="${esc(s.path)}" spellcheck="false" placeholder="CSV ファイルの場所（{Season} と書くと Season 名に置き換わります）"><button data-act="browse">選ぶ</button>`;
+        rows += `<tr data-i="${i}"><td><input type="checkbox" data-k="enabled"${s.enabled ? ' checked' : ''} title="照合と同期の対象にする"></td>` +
           `<td style="width:110px"><input type="text" data-k="name" value="${esc(s.name)}"></td>` +
           `<td>${s.type === 'csv' ? 'CSV' : 'フォルダ'}</td>` +
-          `<td><div class="pathline"><input type="text" data-k="path" value="${esc(s.path)}" spellcheck="false" placeholder="${s.type === 'csv' ? 'CSV ファイルの場所（{Season} と書くと Season 名に置き換わります）' : 'PRM_N に当たる親フォルダ（例: E:\\PRM_N）'}"><button data-act="browse">選ぶ</button></div></td>` +
+          `<td><div class="pathline">${pathBox}</div></td>` +
           `<td class="act"><button data-act="up"${i ? '' : ' disabled'}>上へ</button><button data-act="down"${i < draft.sources.length - 1 ? '' : ' disabled'}>下へ</button><button data-act="del">外す</button></td></tr>`;
       });
       const box = openModal(
         '<h2>保存場所と設定</h2>' +
-        '<p class="muted">照合する保存場所を登録します。フォルダは「親フォルダ / Season / Station / 動画」の階層の、親フォルダを指定してください。上にあるものほど、再生とコピー元の優先順が高くなります。</p>' +
-        `<table class="grid"><tr><th>使う</th><th>名前</th><th>種類</th><th>場所</th><th></th></tr>${rows || '<tr><td colspan="5" class="muted">まだ登録されていません</td></tr>'}</table>` +
+        '<p class="muted">「対象」にチェックを付けた保存場所が、照合と同期の対象になります（はじめはすべて対象です）。フォルダは「親フォルダ / Season / Station / 動画」の階層の、親フォルダを指定してください。NAS のようにサーバーが 2 台に分かれている保存場所は、場所を 1 行に 1 つずつ書くと、1 回の走査で両方を探します。上にあるものほど、再生とコピー元の優先順が高くなります。</p>' +
+        `<table class="grid"><tr><th>対象</th><th>名前</th><th>種類</th><th>場所</th><th></th></tr>${rows || '<tr><td colspan="5" class="muted">まだ登録されていません</td></tr>'}</table>` +
         '<div class="setrow"><button data-act="addfolder">フォルダを追加</button><button data-act="addcsv">CSV を追加</button></div>' +
         '<h3>照合</h3>' +
         `<label class="setrow"><input type="checkbox" id="setIgnore"${st.ignore_ext ? ' checked' : ''}>拡張子を無視して照合する（AVI と MP4 を同じ動画とみなす）</label>` +
@@ -1323,6 +1368,8 @@
         '<h3>CSV</h3>' +
         `<label class="setrow">拡張子をそろえる基準にする保存場所<select id="setExtRef"><option value="auto">自動（上にある保存場所を優先）</option>${folderOpts}</select></label>` +
         `<label class="setrow">埋め込まれた撮影日時の解釈<select id="setTz"><option value="asis"${st.embedded_tz === 'asis' ? ' selected' : ''}>記録されたままの時刻を使う</option><option value="utc"${st.embedded_tz === 'utc' ? ' selected' : ''}>UTC とみなして PC の時刻帯に直す（MP4 のみ）</option></select></label>` +
+        `<label class="setrow">「削除する」動画の移動先（退避先）: HDD のボリューム名<input type="text" id="setBkVol" value="${esc(st.backup_volume || '')}" style="width:150px" spellcheck="false">フォルダ名<input type="text" id="setBkDir" value="${esc(st.backup_folder || '')}" style="width:150px" spellcheck="false"></label>` +
+        '<p class="hint">ボリューム名は、エクスプローラーでドライブ名の前に出る名前です。ドライブ文字が変わっても、同じ HDD に入ります。ボリューム名の代わりに、E:\\ のような場所も書けます。</p>' +
         `<label class="setrow">CSV にしかない動画を「残す」とした行に書く印<input type="text" id="setMarkText" value="${esc(st.mark_text || '')}" style="width:140px">書く列<input type="text" id="setMarkCols" value="${esc((st.mark_cols || []).join(', '))}" style="width:200px" spellcheck="false"></label>` +
         '<p class="hint">書く列は、左から順に CSV の見出しと照らし、最初に見つかった列を使います。空欄と NA は印に置き換え、ほかの文字が入っている行では後ろに足します。印を空にすると、付けません。</p>' +
         '<label class="setcol">CSV に足す行の既定値（1 行に 1 列、「列名=値」の形。ここにない列は空欄になります）' +
@@ -1350,6 +1397,8 @@
       st.add_defaults_text = g('setAddDefs').value;
       st.mark_text = g('setMarkText').value.trim();
       st.mark_cols = g('setMarkCols').value.split(/[,;、]+/).map((x) => x.trim()).filter(Boolean);
+      st.backup_volume = g('setBkVol').value.trim();
+      st.backup_folder = g('setBkDir').value.trim();
       st.autoplay = g('setAutoplay').checked;
       st.auto_next = g('setAutoNext').checked;
       st.ffmpeg = g('setFfmpeg').value;
@@ -1359,6 +1408,12 @@
       const k = e.target.dataset.k;
       if (!tr || !k) return;
       const s = draft.sources[Number(tr.dataset.i)];
+      if (k === 'path' && s.type === 'folder') {
+        // フォルダの場所は、1 行に 1 つ（NAS が 2 台に分かれているときは 2 行）
+        s.paths = e.target.value.split('\n').map((x) => x.trim()).filter(Boolean);
+        s.path = s.paths[0] || '';
+        return;
+      }
       s[k] = e.target.type === 'checkbox' ? e.target.checked : e.target.value;
     }
     async function onClick(e) {
@@ -1378,7 +1433,10 @@
       } else if (act === 'del') { draft.sources.splice(i, 1); render(); }
       else if (act === 'up' && i > 0) { draft.sources.splice(i - 1, 0, draft.sources.splice(i, 1)[0]); render(); }
       else if (act === 'down' && i < draft.sources.length - 1) { draft.sources.splice(i + 1, 0, draft.sources.splice(i, 1)[0]); render(); }
-      else if (act === 'browse') { browsing = { index: i, mode: draft.sources[i].type === 'csv' ? 'csv' : 'folder' }; showBrowse(draft.sources[i].path || ''); }
+      else if (act === 'browse' || act === 'browseadd') {
+        browsing = { index: i, mode: draft.sources[i].type === 'csv' ? 'csv' : 'folder', add: act === 'browseadd' };
+        showBrowse(draft.sources[i].path || '');
+      }
       else if (act === 'cancel') closeModal();
       else if (act === 'save') {
         const parsed = textToDefs(draft.settings.add_defaults_text);
@@ -1425,7 +1483,16 @@
       const act = b.dataset.act;
       if (act === 'go') showBrowse(b.dataset.path);
       else if (act === 'jump') showBrowse(document.getElementById('brPath').value.trim());
-      else if (act === 'pick') { draft.sources[browsing.index].path = b.dataset.path; browsing = null; render(); }
+      else if (act === 'pick') {
+        const src = draft.sources[browsing.index];
+        if (src.type === 'folder') {
+          // 「選ぶ」は入れ替え、「足す」は場所をもう 1 つ足す
+          const cur = browsing.add ? (src.paths || (src.path ? [src.path] : [])) : [];
+          src.paths = cur.filter((x) => x !== b.dataset.path).concat([b.dataset.path]);
+          src.path = src.paths[0];
+        } else src.path = b.dataset.path;
+        browsing = null; render();
+      }
       else if (act === 'back') { browsing = null; render(); }
     }
 
@@ -1494,47 +1561,97 @@
     return `<div class="result"><b>${esc(title)}</b>${extra || ''}<div class="path">${esc(path)}</div>` +
       `<button class="link" data-openpath="${esc(path)}">保存先のフォルダを開く</button></div>`;
   }
-  // 書き出しの窓: 元の CSV に行を書き足す（実行）
-  function csvAddHtml(c) {
-    const names = c.basis.map((b) => b.name).join('、');
-    let h = '<p>「残す」と判断した動画のうち、' + (names ? `<b>${esc(names)}</b> ` : '基準の保存場所') +
-      `にあって CSV に行がないものの行を、元の CSV（${esc(c.path)}）の末尾に書き足します。すでにある行は変更しません。` +
-      '書き込む前に CSV の控えを作り、書いたあとに CSV を読み直して確かめます。</p>';
-    h += '<label class="setrow">動画があることを確かめる保存場所<select id="exAddSrc">' +
-      `<option value="auto"${c.choice === 'auto' ? ' selected' : ''}>自動（名前に NAS を含む保存場所）</option>` +
-      c.folders.map((f) => `<option value="${esc(f.id)}"${c.choice === f.id ? ' selected' : ''}>${esc(f.name)}</option>`).join('') +
-      '</select></label>';
-    let block = '';
-    if (!c.basis.length) block = '名前に NAS を含む保存場所がありません。動画があることを確かめる保存場所を選んでください。';
-    else if (c.sources_changed) block = '保存場所の登録が、走査のあとに変わっています。「走査」をやり直してから実行してください。';
-    else if (!c.exists) block = 'CSV が見つかりません。';
-    if (block) h += `<div class="warnbox">${esc(block)}</div>`;
-    h += `<div class="setrow">対象<b id="exAddN">${nf(c.target)} 本</b></div>`;
-    if (c.elsewhere) h += `<p class="hint">「残す」と判断した CSV にない動画のうち ${nf(c.elsewhere)} 本は、${esc(names || '基準の保存場所')} にないので対象外です（コピーしたあとで追加できます）。</p>`;
-    if (c.changed) h += '<p class="hint">CSV が走査のあとに変わっています。実行のときに CSV を読み直してから対象を決めるので、本数が変わることがあります。</p>';
-    h += '<p class="hint">追加する行の DateTime とほかの列には、上の「更新後の CSV」と同じ決まりの値が入ります。</p>';
-    h += `<div class="setrow"><button data-ex="csvadd"${block || !c.target ? ' disabled' : ''}>CSV に ${nf(c.target)} 行を追加する</button></div>`;
+  // 書き出しの窓: 同期（動画のコピーと移動、CSV の更新）
+  function syncHtml(c) {
+    const sm = c.summary, cv = c.csv;
+    const sum = (o) => Object.values(o).reduce((a, v) => [a[0] + v[0], a[1] + v[1]], [0, 0]);
+    const list = (o, word) => Object.entries(o).map(([name, v]) => `${esc(name)} ${word} ${nf(v[0])} 本（${fmtSize(v[1])}）`).join('、');
+    const nCopy = sum(sm.copy), nMove = sum(sm.move);
+    let h = '<p>判断どおりに、動画と CSV をそろえます。「残す」と判断した動画は、ない保存場所へコピーします。' +
+      '「削除する」と判断した動画は、退避先へ Season からの階層を保ったまま移し、元のフォルダからは消します。' +
+      'CSV には、現存する動画の行を足し、「削除する」と判断した動画の行の DeleteFlag を TRUE にします（行は消しません）。拡張子の違いは、そのままにします。</p>';
+    for (const b of c.blocks) h += `<div class="warnbox">${esc(b)}</div>`;
+    if (cv) {
+      const nAdd = cv.add_keep + cv.add_delete;
+      const parts = [`行を足す ${nf(nAdd)} 本（残す ${nf(cv.add_keep)}、削除する ${nf(cv.add_delete)}）`];
+      if (cv.has_delflag) parts.push(`DeleteFlag を TRUE にする ${nf(cv.flag)} 本（${nf(cv.flag_rows)} 行）`);
+      if (cv.mark_col) parts.push(`${esc(cv.mark_col)} 列に「${esc(cv.mark_text)}」と書く ${nf(cv.mark)} 本`);
+      const nCsv = nAdd + (cv.has_delflag ? cv.flag : 0) + (cv.mark_col ? cv.mark : 0);
+      h += `<label class="setrow"><input type="checkbox" id="syCsv"${nCsv || cv.add_undecided ? ' checked' : ' disabled'}>CSV を更新する<b id="syCsvN">${parts.join('、')}</b></label>`;
+      if (cv.add_undecided) h += `<label class="setrow sub"><input type="checkbox" id="syUndecided">まだ判断していない動画の行も足す<b>${nf(cv.add_undecided)} 本</b></label>`;
+      if (!cv.has_delflag) h += '<p class="hint">この CSV には DeleteFlag 列がないので、TRUE にはできません。</p>';
+      if (!cv.exists) h += '<div class="warnbox">CSV が見つかりません。</div>';
+    }
+    h += `<label class="setrow"><input type="checkbox" id="syCopy"${nCopy[0] ? ' checked' : ' disabled'}>「残す」動画をコピーする<b id="syCopyN">${nCopy[0] ? list(sm.copy, 'へ') : '0 本'}</b></label>`;
+    h += `<label class="setrow"><input type="checkbox" id="syMove"${nMove[0] && !c.backup_error ? ' checked' : ' disabled'}>「削除する」動画などを退避先へ移す<b id="syMoveN">${nMove[0] ? list(sm.move, 'から') : '0 本'}</b></label>`;
+    h += `<p class="hint">退避先: ${c.backup ? esc(c.backup) : `ボリューム名「${esc(c.backup_volume)}」の HDD の ${esc(c.backup_folder)} フォルダ`}` +
+      '（「保存場所と設定」で変えられます）。正としなかったファイル（サイズ違い、場所内の重複）も、ここへ移します。</p>';
+    if (c.backup_error) h += `<div class="warnbox">${esc(c.backup_error)}</div>`;
+    if (c.offline.length) h += `<div class="warnbox">保存場所に接続できません: ${esc(c.offline.join('、'))}</div>`;
+    for (const x of c.space) {
+      if (!x.ok) h += `<div class="warnbox">空き容量が足りません: ${esc(x.where)}（必要 ${fmtSize(x.need)}、空き ${fmtSize(x.free)}）</div>`;
+    }
+    const skips = Object.entries(sm.skip);
+    if (skips.length) {
+      h += '<div class="warnbox">次の動画は、同期では扱いません（一覧は「計画を書き出す」で確かめられます）。<ul>' +
+        skips.map(([why, n]) => `<li>${esc(why)}: ${nf(n)} 本</li>`).join('') + '</ul></div>';
+    }
+    if (sm.undecided) h += `<p class="hint">まだ判断していない不一致が ${nf(sm.undecided)} 本あります。判断した分だけを実行します。</p>`;
+    const blocked = c.blocks.length || c.offline.length || c.space.some((x) => !x.ok);
+    h += `<div class="setrow"><button class="primary" data-ex="sync"${blocked ? ' disabled' : ''}>同期を実行する</button>` +
+      `<button data-ex="plan"${c.blocks.length ? ' disabled' : ''}>計画を書き出す（確認用）</button></div>`;
     return h;
   }
-  function csvAddResultHtml(r) {
-    const basis = r.basis.join('、');
-    let x = `<div>対象 ${nf(r.targets)} 本のうち、${nf(r.added)} 行を書き足しました。</div>`;
-    if (r.added && (r.added_embedded || r.added_mtime || r.added_na)) {
-      x += `<div>DateTime: 埋め込まれた撮影日時から ${nf(r.added_embedded)} 行、ファイルの更新日時から ${nf(r.added_mtime)} 行、NA ${nf(r.added_na)} 行</div>`;
+  function syncConfirmHtml(c, o) {
+    const sm = c.summary, cv = c.csv;
+    const tot = (x) => Object.values(x).reduce((a, v) => a + v[0], 0);
+    const lines = [];
+    if (o.csv && cv) {
+      const nAdd = cv.add_keep + cv.add_delete + (o.undecided_rows ? cv.add_undecided : 0);
+      lines.push(`CSV（${esc(cv.path)}）: ${nf(nAdd)} 行を足し、${nf(cv.has_delflag ? cv.flag_rows : 0)} 行の DeleteFlag を TRUE にします。書き込む前に控えを作ります。`);
     }
-    if (r.added && !r.refresh_error) {
-      x += r.verified === r.added
-        ? `<div>CSV を読み直して、書き足した ${nf(r.added)} 行すべてが動画の行として読めることを確かめました。</div>`
-        : `<div class="warnbox">書き足した ${nf(r.added)} 行のうち、読み直して確かめられたのは ${nf(r.verified)} 行です。CSV の末尾を確かめてください（${esc(r.unverified.join('、'))}）。</div>`;
+    if (o.copy) lines.push(`動画 ${nf(tot(sm.copy))} 本をコピーします（すでにあるファイルには上書きしません）。`);
+    if (o.move) lines.push(`動画 ${nf(tot(sm.move))} 本を、退避先（${esc(c.backup)}）へ移し、元のフォルダから消します。`);
+    if (o.move && !o.csv && cv && (cv.flag || cv.add_delete)) {
+      lines.push('CSV を更新しないので、「削除する」動画のうち、CSV にまだ削除の記録（DeleteFlag が TRUE の行）がないものは移しません。');
     }
-    let h = r.added ? resultHtml('CSV に行を書き足しました', r.path, x)
-      : `<div class="result"><b>書き足す行はありませんでした</b><div>対象 ${nf(r.targets)} 本。CSV は変更していません。</div></div>`;
-    if (r.refresh_error) h += `<div class="warnbox">書き足しは済みましたが、CSV の読み直しに失敗しました（${esc(r.refresh_error)}）。「走査」をやり直してください。</div>`;
-    if (r.changed) h += `<div class="warnbox">${nf(r.changed)} 本は、${esc(basis)} に走査のときと同じファイルが見つからなかったため、書き足していません。「走査」をやり直して確かめてください。</div>`;
-    if (r.unreadable) h += `<div class="warnbox">${nf(r.unreadable)} 本は、動画を読めず撮影日時を確かめられなかったため、書き足していません。` +
-      (r.offline.length ? `${esc(r.offline.join('、'))} に接続できません。` : '') + '接続を確かめて、もう一度実行してください。</div>';
-    if (r.backup) h += resultHtml(r.backup_new ? '書き込む前の CSV の控え' : '書き込む前の CSV の控え（今日の最初の書き足しの前に作ったもの）', r.backup);
-    if (r.record) h += resultHtml('書き足した行の記録', r.record);
+    return '次のことを行います。よろしいですか。<ul>' + lines.map((l) => `<li>${l}</li>`).join('') + '</ul>';
+  }
+  function syncResultHtml(r) {
+    let x = `<div>動画: コピー ${nf(r.copied)} 本、退避先へ移動 ${nf(r.moved)} 本` +
+      (r.already ? `、すでにコピー先にあった ${nf(r.already)} 本` : '') + `（予定 ${nf(r.planned)} 本、${fmtSize(r.bytes)}）</div>`;
+    const cr = r.csv;
+    if (cr) {
+      x += `<div>CSV: ${nf(cr.added)} 行を足し（うち DeleteFlag が TRUE のもの ${nf(cr.added_true)} 行）、` +
+        `${nf(cr.flagged)} 行の DeleteFlag を TRUE にしました` + (cr.marked ? `。印を付けた行 ${nf(cr.marked)} 行` : '') + '</div>';
+      if ((cr.added || cr.flagged || cr.marked) && !cr.refresh_error) {
+        const okAll = cr.verified === cr.added && (cr.flag_verified === undefined || cr.flag_verified === cr.flag_items);
+        x += okAll ? '<div>CSV を読み直して、足した行と DeleteFlag が読めることを確かめました。</div>'
+          : `<div class="warnbox">CSV を読み直したところ、確かめられない行がありました（足した行 ${nf(cr.verified)} / ${nf(cr.added)}）。CSV を確かめてください。</div>`;
+      }
+    }
+    if (r.remaining) {
+      x += r.remaining.ops || r.remaining.skips
+        ? `<div>走査をやり直しました。まだ残っている操作: ${nf(r.remaining.ops)} 件、同期では扱わない動画: ${nf(r.remaining.skips)} 件</div>`
+        : '<div>走査をやり直して、判断した動画がそろったことを確かめました。</div>';
+    }
+    let h = `<div class="result"><b>${r.cancelled ? '同期を中止しました（済んだ分はそのまま残っています）' : '同期が終わりました'}</b>${x}</div>`;
+    if (r.failed || r.skipped || r.partial) {
+      h += `<div class="warnbox">行わなかった操作 ${nf(r.skipped)} 件、失敗 ${nf(r.failed)} 件、退避先へ写したが元を消せなかったもの ${nf(r.partial)} 件。` +
+        'くわしくは同期の記録を見てください。<ul>' +
+        r.problems.slice(0, 8).map((p) => `<li>${esc(p.station)} / ${esc(p.file)}（${esc(p.where)}）: ${esc(p.note)}</li>`).join('') +
+        (r.problems.length > 8 ? '<li>ほか</li>' : '') + '</ul></div>';
+    }
+    if (cr && cr.changed) h += `<div class="warnbox">${nf(cr.changed)} 本は、走査のときと同じファイルが見つからなかったため、CSV に行を足していません。</div>`;
+    if (cr && cr.unreadable) h += `<div class="warnbox">${nf(cr.unreadable)} 本は、動画を読めず撮影日時を確かめられなかったため、CSV に行を足していません。</div>`;
+    if (cr && cr.no_delflag) h += `<div class="warnbox">CSV に DeleteFlag 列がないため、${nf(cr.no_delflag)} 本は TRUE にできませんでした。</div>`;
+    if (cr && cr.refresh_error) h += `<div class="warnbox">CSV の読み直しに失敗しました（${esc(cr.refresh_error)}）。「走査」をやり直してください。</div>`;
+    if (r.rescan_error) h += `<div class="warnbox">走査のやり直しに失敗しました（${esc(r.rescan_error)}）。「走査」をやり直してください。</div>`;
+    if (r.report) h += resultHtml('同期の記録（動画ごとの操作と結果）', r.report);
+    if (r.backup && r.moved) h += resultHtml('退避先', r.backup);
+    if (cr && cr.backup) h += resultHtml('書き込む前の CSV の控え', cr.backup);
+    if (cr && cr.record) h += resultHtml('CSV に足した行の記録', cr.record);
+    if (cr && cr.record_changes) h += resultHtml('CSV で書き換えた行の記録', cr.record_changes);
     return h;
   }
   // 書き出しの窓: 追加する行の DateTime の取得元と、その根拠
@@ -1583,21 +1700,22 @@
   async function openExport() {
     const d = S.data;
     if (!d) { toast('先に Season を走査してください'); return; }
-    let counts = null, cerr = '', all = null, addc = null, aerr = '';
+    let counts = null, cerr = '', all = null, syc = null, serr = '';
     if (d.csv) {
       try { counts = await api('/api/export', { season: S.season, kind: 'csv_counts' }); } catch (e) { cerr = e.message; }
-      try { addc = await api('/api/export', { season: S.season, kind: 'csv_add_counts' }); } catch (e) { aerr = e.message; }
     }
+    try { syc = await api('/api/export', { season: S.season, kind: 'sync_counts' }); } catch (e) { serr = e.message; }
     try { all = await api('/api/export', { season: S.season, kind: 'all_counts' }); } catch (e) { all = null; }
-    let h = `<h2>書き出しと実行 ${esc(d.season)}</h2><p class="muted">「CSV に行を追加する」のほかは、保存場所のファイルと元の CSV を変更しません。書き出したファイルは作業用の保存先に作られます。</p>`;
+    let h = `<h2>書き出しと実行 ${esc(d.season)}</h2><p class="muted">保存場所の動画と元の CSV を変更するのは、「同期を実行する」だけです。ほかは書き出しで、ファイルは作業用の保存先に作られます。</p>`;
+    h += '<h3>同期を実行する（HDD、NAS、CSV をそろえる）</h3><div id="exSyncBox">' + (syc ? syncHtml(syc) : `<div class="errbox">${esc(serr)}</div>`) + '</div><div id="exSyncOut"></div>';
     h += '<h3>照合結果の一覧</h3><p>全動画の所在、状態、判断、メモを CSV にします。</p><div class="setrow"><button data-ex="result">一覧を書き出す</button></div><div id="exResult"></div>';
     h += '<h3>更新後の CSV</h3>';
     if (!d.csv) h += '<p class="muted">CSV が保存場所に登録されていないため、使えません。</p>';
     else if (!counts) h += `<div class="errbox">${esc(cerr)}</div>`;
     else {
-      h += '<p>判断と照合の結果を反映した CSV を、別の名前で書き出します。変更しない行は元のまま書き写します。</p>' +
+      h += '<p>判断と照合の結果を反映した CSV を、別の名前で書き出します（元の CSV は変えません）。変更しない行は元のまま書き写します。File の拡張子をそろえた CSV は、いまのところここでだけ作れます。</p>' +
         `<label class="setrow"><input type="checkbox" id="exAdd" checked>行を追加する（「残す」と判断した、CSV にない動画）<b>${nf(counts.add)} 本</b></label>` +
-        `<label class="setrow"><input type="checkbox" id="exRemove" checked>行を削除する（「削除する」と判断した動画）<b>${nf(counts.remove)} 本、${nf(counts.remove_rows)} 行</b></label>` +
+        `<label class="setrow"><input type="checkbox" id="exRemove">行を削除する（「削除する」と判断した動画。同期では行を消さず、DeleteFlag を TRUE にします）<b>${nf(counts.remove)} 本、${nf(counts.remove_rows)} 行</b></label>` +
         `<label class="setrow"><input type="checkbox" id="exExt" checked>File の拡張子を実ファイルにそろえる<b>${nf(counts.ext)} 本、${nf(counts.ext_rows)} 行</b></label>` +
         markRowHtml(counts) +
         (counts.has_dt ? dtSourceHtml(counts)
@@ -1606,9 +1724,7 @@
         '<div class="setrow"><button data-ex="csv">更新後の CSV を書き出す</button>' +
         (counts.has_dt ? '<button data-ex="dtcheck">埋め込みの日時を既存の DateTime と突き合わせる</button>' : '') + '</div><div id="exCsv"></div>';
     }
-    if (d.csv) h += '<h3>CSV に行を追加する（元の CSV に書き込みます）</h3><div id="exAddBox">' + (addc ? csvAddHtml(addc) : `<div class="errbox">${esc(aerr)}</div>`) + '</div><div id="exAddOut"></div>';
-    h += '<h3>実行計画（確認用）</h3><p>判断どおりにそろえるために必要なコピーと退避の一覧です。コピーと退避は、この版では実行しません。</p>' +
-      '<div class="setrow"><button data-ex="plan">実行計画を書き出す</button></div><div id="exPlan"></div>';
+
     if (all && all.seasons.length) {
       const t = all.totals;
       h += '<h3>全 Season をまとめて書き出す</h3>' +
@@ -1621,17 +1737,14 @@
     const box = openModal(h);
     box.onchange = async (e) => {
       if (e.target.id === 'exDtSrc') setDtSource(e.target.value);
-      if (e.target.id === 'exAddSrc') {
-        // 動画があることを確かめる保存場所を変えた: 設定に保存して、対象の本数を出し直す
-        const cfg = JSON.parse(JSON.stringify(S.cfg));
-        cfg.settings.csv_add_source = e.target.value;
-        try {
-          S.cfg = (await api('/api/config', cfg)).config;
-          addc = await api('/api/export', { season: S.season, kind: 'csv_add_counts' });
-          document.getElementById('exAddBox').innerHTML = csvAddHtml(addc);
-          document.getElementById('exAddOut').innerHTML = '';
-        } catch (err) { toast(err.message, true); }
+      if (e.target.closest('#exSyncBox')) {            // 行う内容のチェックを変えたら、確認を出し直してもらう
+        const out = document.getElementById('exSyncOut');
+        if (out && document.getElementById('exSyncConfirm')) out.innerHTML = '';
       }
+    };
+    const syncOpts = () => {
+      const on = (id) => { const el = document.getElementById(id); return !!(el && el.checked && !el.disabled); };
+      return { csv: on('syCsv'), copy: on('syCopy'), move: on('syMove'), undecided_rows: on('syUndecided'), mark: true };
     };
     box.onclick = async (e) => {
       const t = e.target;
@@ -1640,30 +1753,40 @@
       const ex = t.dataset.ex;
       if (!ex) return;
       try {
-        if (ex === 'csvadd') {
-          // まず確認を出す。書き足すのは「書き足す」を押したときだけ
-          document.getElementById('exAddOut').innerHTML = '<div class="warnbox" id="exAddConfirm">' +
-            `元の CSV（${esc(addc.path)}）の末尾に、${nf(addc.target)} 行を書き足します。すでにある行は変更しません。よろしいですか。` +
-            '<div class="setrow"><button class="primary" data-ex="csvadd-go">書き足す</button><button data-ex="csvadd-cancel">やめる</button></div></div>';
+        if (ex === 'sync') {
+          // まず確認を出す。動画と CSV を変えるのは「実行する」を押したときだけ
+          const o = syncOpts();
+          if (!o.csv && !o.copy && !o.move) { toast('行う内容を 1 つ以上選んでください'); return; }
+          document.getElementById('exSyncOut').innerHTML = '<div class="warnbox" id="exSyncConfirm">' + syncConfirmHtml(syc, o) +
+            '<div class="setrow"><button class="primary" data-ex="sync-go">実行する</button><button data-ex="sync-cancel">やめる</button></div></div>';
           return;
         }
-        if (ex === 'csvadd-cancel') { document.getElementById('exAddOut').innerHTML = ''; return; }
-        if (ex === 'csvadd-go') {
+        if (ex === 'sync-cancel') { document.getElementById('exSyncOut').innerHTML = ''; return; }
+        if (ex === 'sync-stop') {
+          t.disabled = true;
+          await api('/api/cancel', {});
+          return;
+        }
+        if (ex === 'sync-go') {
           await flushSaves();      // 入力中の「CSV に足す行」の値を先に保存する
-          await api('/api/export', { season: S.season, kind: 'csv_add', confirm: true });
-          for (const b of box.querySelectorAll('[data-ex]')) b.disabled = true;
-          document.getElementById('exAddOut').innerHTML = '<p class="hint" id="exAddProg">処理中</p>';
+          await api('/api/export', { season: S.season, kind: 'sync', confirm: true, options: syncOpts() });
+          for (const b of box.querySelectorAll('[data-ex], #exSyncBox input')) b.disabled = true;
+          document.getElementById('exSyncOut').innerHTML = '<div class="setrow"><span class="hint" id="exSyncProg">処理中</span>' +
+            '<button data-ex="sync-stop" title="いまのファイルの途中で止めます。済んだ分はそのまま残ります">中止する</button></div>';
           watchJob((j) => {
-            for (const b of box.querySelectorAll('[data-ex]')) b.disabled = false;
-            loadSeason(S.season);      // 一覧を、書き足したあとの状態にする
-            const out = document.getElementById('exAddOut');
+            for (const b of box.querySelectorAll('[data-ex], #exSyncBox input')) b.disabled = false;
+            refreshSeasons();
+            loadSeason(S.season);      // 一覧を、実行したあとの状態にする
+            const out = document.getElementById('exSyncOut');
             if (!out) return;
-            const ab = document.getElementById('exAddBox');
-            if (j.state === 'error') { out.innerHTML = `<div class="errbox">${esc(j.error || '')}</div>`; return; }
-            out.innerHTML = csvAddResultHtml(j.result);
-            // 対象の本数を出し直す
-            api('/api/export', { season: S.season, kind: 'csv_add_counts' }).then((c) => { addc = c; if (ab) ab.innerHTML = csvAddHtml(c); }).catch(() => {});
-          }, (text) => { const el = document.getElementById('exAddProg'); if (el) el.textContent = text; });
+            const sb = document.getElementById('exSyncBox');
+            out.innerHTML = j.state === 'error' ? `<div class="errbox">${esc(j.error || '')}</div>` : syncResultHtml(j.result);
+            // 残っている操作を出し直す
+            api('/api/export', { season: S.season, kind: 'sync_counts' }).then((c) => { syc = c; if (sb) sb.innerHTML = syncHtml(c); }).catch(() => {});
+          }, (text, j) => {
+            const el = document.getElementById('exSyncProg');
+            if (el) el.textContent = j && j.total > 100000 ? `${j.phase}  ${fmtSize(j.done)} / ${fmtSize(j.total)}` : text;
+          });
           return;
         }
         if (ex === 'result') {
@@ -1671,16 +1794,7 @@
           document.getElementById('exResult').innerHTML = resultHtml(`${nf(r.rows)} 本を書き出しました`, r.path);
         } else if (ex === 'plan') {
           const r = await api('/api/export', { season: S.season, kind: 'plan' });
-          const sm = r.summary;
-          let x = '<table class="grid" style="margin:6px 0">';
-          for (const [name, v] of Object.entries(sm.copy)) x += `<tr><td>${esc(name)} へコピー</td><td class="n">${nf(v[0])} 本、${fmtSize(v[1])}</td></tr>`;
-          for (const [name, v] of Object.entries(sm.quarantine)) x += `<tr><td>${esc(name)} から退避</td><td class="n">${nf(v[0])} 本、${fmtSize(v[1])}</td></tr>`;
-          x += `<tr><td>CSV に行を追加</td><td class="n">${nf(sm.csv_add)} 本</td></tr><tr><td>CSV の行を削除</td><td class="n">${nf(sm.csv_remove)} 本</td></tr>` +
-            `<tr><td>CSV の拡張子を更新</td><td class="n">${nf(sm.csv_ext)} 本</td></tr>` +
-            (sm.csv_mark ? `<tr><td>CSV の行に印を付ける（CSV にしかない動画）</td><td class="n">${nf(sm.csv_mark)} 本</td></tr>` : '') +
-            `<tr><td>手作業で確認</td><td class="n">${nf(sm.manual)} 本</td></tr>` +
-            `<tr><td>未判断のまま</td><td class="n">${nf(sm.undecided)} 本</td></tr></table>`;
-          document.getElementById('exPlan').innerHTML = resultHtml(`${nf(r.rows)} 件の作業を書き出しました`, r.path, x);
+          document.getElementById('exSyncOut').innerHTML = resultHtml(`同期で行う操作の一覧（${nf(r.rows)} 件）を書き出しました。何も変更していません`, r.path);
         } else if (ex === 'all') {
           const scope = document.getElementById('exAllEvery').checked ? 'all' : 'mismatch';
           await api('/api/export', { season: S.season, kind: 'all', options: { scope } });

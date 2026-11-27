@@ -332,7 +332,7 @@ def test_mark_csv_only_rows(server):
     assert job['state'] == 'done' and (job['result']['marked'], job['result']['mark_col']) == (1, 'Note')
     assert 'empty,"line one\nline two; csvのみ"\r\n' in open(job['result']['path'], encoding='utf-8-sig', newline='').read()
     st, r = c.post('/api/export', {'season': S, 'kind': 'plan'})
-    assert r['summary']['csv_mark'] == 1
+    assert r['csv']['mark'] == 1
     c.post('/api/decide', {'season': S, 'ids': [k], 'decision': ''})
 
 
@@ -391,3 +391,50 @@ def test_csv_add_needs_confirmation_and_appends_rows(server):
     assert items[('BSN0001', 'IMG_0014')][3] == 7 and items[('BSN0001', 'IMG_0014')][0] == i14
     st, cnt = c.post('/api/export', {'season': S, 'kind': 'csv_add_counts'})
     assert cnt['target'] == 0 and not cnt['changed']
+
+
+def test_sync_needs_confirmation_and_can_be_cancelled(server, tmp_path_factory):
+    """同期（動画のコピーと移動、CSV の更新）は、確認を付けた要求だけを受け付ける。"""
+    c, tree = server
+    S = fixture.SEASON
+    bk = str(tmp_path_factory.mktemp('backup_hdd'))
+    st, cfg = c.get('/api/state')
+    conf = cfg['config']
+    assert conf['settings']['backup_folder'] == 'DeleteBackup' and conf['settings']['dt_source'] in ('embedded', 'embedded_mtime')
+    conf['settings']['backup_volume'] = bk
+    c.post('/api/config', conf)
+    c.post('/api/scan', {'season': S})
+    assert c.wait_job()['state'] == 'done'
+    items, p = ids(c)
+    assert len(items[('BSN0001', 'IMG_0001')]) == 10           # 一覧の各行に、Species と DeleteFlag の区分が付く
+    assert p['csv']['has_species'] and not p['csv']['has_delflag'] and p['sources'][0]['paths'] == [tree['hdd']]
+    i7, i8 = items[('BSN0001', 'IMG_0007')][0], items[('BSN0001', 'IMG_0008')][0]
+    for i in [x[0] for x in items.values() if x[5]]:
+        c.post('/api/decide', {'season': S, 'ids': [i], 'decision': ''})
+    c.post('/api/decide', {'season': S, 'ids': [i7], 'decision': 'keep'})          # HDD にだけある
+    c.post('/api/decide', {'season': S, 'ids': [i8], 'decision': 'delete'})        # NAS にだけあり、CSV にない
+    st, cnt = c.post('/api/export', {'season': S, 'kind': 'sync_counts'})
+    assert st == 200 and cnt['blocks'] == [] and cnt['backup'] == os.path.join(bk, 'DeleteBackup')
+    assert cnt['summary']['copy'] == {'NAS': [1, os.path.getsize(os.path.join(tree['hdd'], S, 'BSN0001', 'IMG_0007.AVI'))]}
+    assert cnt['summary']['move']['NAS'][0] == 1 and not cnt['csv']['has_delflag']
+    src8 = os.path.join(tree['nas'], S, 'BSN0001', 'IMG_0008.MP4')
+    data8 = open(src8, 'rb').read()
+    st, r = c.post('/api/cancel', {})
+    assert st == 409                                             # 実行中の処理がない
+    for body in ({'season': S, 'kind': 'sync'}, {'season': S, 'kind': 'sync', 'confirm': 1}):
+        st, r = c.post('/api/export', body)
+        assert st == 400 and os.path.isfile(src8) and not os.path.exists(os.path.join(bk, 'DeleteBackup'))
+    st, r = c.post('/api/export', {'season': S, 'kind': 'sync', 'confirm': True, 'options': {}})
+    assert st == 200 and r['job']['kind'] == 'sync' and r['job']['cancel'] is False
+    job = c.wait_job()
+    assert job['state'] == 'done', job
+    res = job['result']
+    assert (res['copied'], res['moved'], res['failed'], res['skipped']) == (1, 1, 0, 0) and res['remaining'] == {'ops': 0, 'skips': 0}
+    assert open(os.path.join(tree['nas'], S, 'BSN0001', 'IMG_0007.AVI'), 'rb').read() == \
+        open(os.path.join(tree['hdd'], S, 'BSN0001', 'IMG_0007.AVI'), 'rb').read()
+    assert not os.path.exists(src8) and open(os.path.join(bk, 'DeleteBackup', S, 'BSN0001', 'IMG_0008.MP4'), 'rb').read() == data8
+    assert res['csv']['added'] == cnt['csv']['add_keep'] + cnt['csv']['add_delete'] and res['csv']['no_delflag'] == 1
+    assert os.path.isfile(res['report'])
+    items, p = ids(c)
+    assert items[('BSN0001', 'IMG_0007')][4] & 1 == 0            # 欠けが解消した
+    assert items[('BSN0001', 'IMG_0008')][3] == 4                # 動画はなくなり、CSV の行だけが残る

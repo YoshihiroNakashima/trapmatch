@@ -13,6 +13,7 @@ sys.path.insert(0, HERE)
 import fixture  # noqa: E402
 import tm_core  # noqa: E402
 import tm_csv  # noqa: E402
+import tm_sync  # noqa: E402
 from test_core import REAL_DEFAULT_TAIL, REAL_HEADER, _read_csv, by_name, make_store, scan  # noqa: E402
 
 S = 'N250102'
@@ -167,37 +168,33 @@ def test_split_folders_are_one_season(tmp_path):
         ['N250102', 'N250102_P02', 'BSN0004', 'IMG_0001.AVI']]
     assert len(lines) == len(orig) + 3
 
-    # 実行計画: コピー先と退避先は、Season フォルダの名前を含む
-    res, rows = _plan(store)
-    copies = {(r[list(r)[1]], r[list(r)[2]]): r for r in rows if r[list(r)[0]] == 'コピー'}
-    cols = list(rows[0])
-    c = copies[('BSN0003', 'IMG_0002')]
-    assert c[cols[3]] == os.path.join(t['nas'], S, 'BSN0003', 'IMG_0002.AVI')
-    assert c[cols[4]] == os.path.join(t['hdd'], 'N250102_P02', 'BSN0003', 'IMG_0002.AVI')     # Station があるフォルダへ
-    assert c[cols[6]] == ''
-    c = copies[('BSN0004', 'IMG_0001')]
-    assert c[cols[4]] == os.path.join(t['nas'], S, 'BSN0004', 'IMG_0001.AVI') and c[cols[6]] == ''
-    c = copies[('BSN0005', 'IMG_0001')]
-    # コピー先に Station がなく、Season フォルダが複数あって決められない: 最初のフォルダにして、確かめるよう書く
-    assert c[cols[4]] == os.path.join(t['hdd'], 'N250102_P01', 'BSN0005', 'IMG_0001.AVI')
-    assert '複数' in c[cols[6]] and 'N250102_P01、N250102_P02' in c[cols[6]]
+    # 同期の計画: コピー先と退避先は、Season フォルダの名前を含む
+    plan = tm_sync.build_plan(store, S)
+    op = {(o['station'], o['stem'], o['act']): o for o in plan['ops']}
+    c = op[('BSN0003', 'IMG_0002', 'copy')]
+    assert c['src'] == os.path.join(t['nas'], S, 'BSN0003', 'IMG_0002.AVI')
+    assert c['dst'] == os.path.join(t['hdd'], 'N250102_P02', 'BSN0003', 'IMG_0002.AVI')      # Station があるフォルダへ
+    assert op[('BSN0004', 'IMG_0001', 'copy')]['dst'] == os.path.join(t['nas'], S, 'BSN0004', 'IMG_0001.AVI')
+    # コピー先に Station がなく、Season フォルダが複数あって決められない: コピーしない
+    assert ('BSN0005', 'IMG_0001', 'copy') not in op
+    assert [(x['station'], x['reason'], x['where']) for x in plan['skips']] == [
+        ('BSN0005', 'コピー先の Season フォルダが複数あり、入れる先を決められません', 'HDD')]
 
     # 同じ名前のファイルのうち、P02 のほうを正とする
     tm_core.set_field(store, S, i1, 'pick', hf[1]['pick'])
     tm_core.set_decision(store, S, [i1], 'keep')
     d = tm_core.item_detail(store, S, i1)
     assert d['pick'] == hf[1]['pick']
-    res, rows = _plan(store)
-    mine = [r for r in rows if r[cols[1]] == 'BSN0001' and r[cols[2]] == 'IMG_0001']
-    q = tm_core.quarantine_root
-    hsrc = {'path': t['hdd']}
-    nsrc = {'path': t['nas']}
-    got = sorted((r[cols[0]], r[cols[3]], r[cols[4]]) for r in mine)
-    assert got == sorted([
-        ('退避', hf[0]['path'], os.path.join(q(hsrc), 'N250102_P01', 'BSN0001', 'IMG_0001.AVI')),
-        ('退避', os.path.join(t['nas'], S, 'BSN0001', 'IMG_0001.AVI'), os.path.join(q(nsrc), S, 'BSN0001', 'IMG_0001.AVI')),
-        ('コピー', hf[1]['path'], os.path.join(t['nas'], S, 'BSN0001', 'IMG_0001.AVI')),
-    ])
+    mine = [o for o in tm_sync.build_plan(store, S)['ops'] if (o['station'], o['stem']) == ('BSN0001', 'IMG_0001')]
+    got = [(o['act'], o['src'], o.get('rel') or o['dst'], o['after'] is not None) for o in mine]
+    assert got == [
+        # HDD の P01 のほう（正としなかったファイル）は退避先へ。Season フォルダからの階層を保つ
+        ('move', hf[0]['path'], os.path.join('N250102_P01', 'BSN0001', 'IMG_0001.AVI'), False),
+        # NAS の大きさの違うファイルも退避先へ移し、そのあとに正とするファイルを入れる
+        ('move', os.path.join(t['nas'], S, 'BSN0001', 'IMG_0001.AVI'), os.path.join(S, 'BSN0001', 'IMG_0001.AVI'), False),
+        ('copy', hf[1]['path'], os.path.join(t['nas'], S, 'BSN0001', 'IMG_0001.AVI'), True),
+    ]
+    assert mine[2]['after'] == mine[1]['n']
     # 以前の形の pick（保存場所:ファイル名）は、同じ名前の最初のファイルを指す
     tm_core.set_field(store, S, i1, 'pick', 'hdd:IMG_0001.AVI')
     assert tm_core.item_detail(store, S, i1)['pick'] == hf[0]['pick']
@@ -303,7 +300,6 @@ def test_results_scanned_before_prefix_matching_still_work(tmp_path):
     tm_core.set_decision(store, SE, [ids[('BSN0001', 'IMG_0010')]], 'delete')
     p = tm_core.load_payload(store, SE)
     want_detail = tm_core.item_detail(store, SE, ids[('BSN0001', 'IMG_0012')])
-    want_plan = _read_csv(tm_core.export_plan(store, SE)['path'])
     want_csv = open(tm_core.export_csv(store, SE, {}, tm_core.Job('x', SE))['path'], 'rb').read()
     # 0.2.0 の形に戻す: ファイルの情報は 4 項目、Season フォルダと照合の方法の記録はない
     con = store.connect(SE)
@@ -311,8 +307,8 @@ def test_results_scanned_before_prefix_matching_still_work(tmp_path):
         fl = {k: [f[:4] for f in v] for k, v in json.loads(files).items()}
         con.execute('UPDATE items SET files=? WHERE id=?', (json.dumps(fl, ensure_ascii=False, separators=(',', ':')), item_id))
     meta = tm_core.get_meta(con)
-    info = {k: v for k, v in meta['info'].items() if k not in ('season_dirs', 'station_dirs', 'station_multi')}
-    csv_meta = {k: v for k, v in meta['csv'].items() if k not in ('season_name', 'i_sub', 'station_sub', 'station_season')}
+    info = {k: v for k, v in meta['info'].items() if k not in ('season_dirs', 'season_roots', 'station_dirs', 'station_multi')}
+    csv_meta = {k: v for k, v in meta['csv'].items() if k not in ('season_name', 'i_sub', 'station_sub', 'station_season', 'i_species', 'i_delflag')}
     tm_core.set_meta(con, info=info, csv=csv_meta)
     con.execute("DELETE FROM meta WHERE key IN ('season_prefix', 'inherited_from')")
     con.commit()
@@ -323,7 +319,10 @@ def test_results_scanned_before_prefix_matching_still_work(tmp_path):
     got = tm_core.item_detail(store, SE, ids[('BSN0001', 'IMG_0012')])
     assert [[(f['path'], f['folder'], f['pick']) for f in s.get('files', [])] for s in got['sources']] == \
            [[(f['path'], f['folder'], f['pick']) for f in s.get('files', [])] for s in want_detail['sources']]
-    assert _read_csv(tm_core.export_plan(store, SE)['path']) == want_plan
+    # 同期は、以前の版の走査結果では行わない（走査をやり直してもらう）
+    with pytest.raises(ValueError) as e:
+        tm_sync.build_plan(store, SE)
+    assert '走査' in str(e.value)
     assert open(tm_core.export_csv(store, SE, {}, tm_core.Job('x', SE))['path'], 'rb').read() == want_csv
     # 0.2.0 以前の走査結果では、CSV の行は名前の全体で照合する（走査したときと同じ行を対象にする）
     m = tm_core.season_matcher({'season': 'N250102'})
