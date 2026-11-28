@@ -348,8 +348,34 @@ def _drop_partial(path, old, data):
         return False
 
 
+def cell_text(value, delim, quote_all=False):
+    """列の値 1 つを、CSV に書く文字列にする（必要なときだけ引用符で囲む）。"""
+    if quote_all:
+        return value if value in ('', 'NA') else '"' + value.replace('"', '""') + '"'
+    if delim in value or '"' in value or '\n' in value or '\r' in value:
+        return '"' + value.replace('"', '""') + '"'
+    return value
+
+
+def append_fields(raw, delim, ncols, values, quote_all=False):
+    """1 レコードの元のテキストの右端に、列を足す。すでにある部分は 1 文字も変えない。
+
+    列が見出し（ncols 列）より少ないレコードは、空欄の列を補ってから足す。
+    空の行（改行だけ）はそのまま返す。見出しより列が多いレコードは、足す位置がずれるので None を返す。
+    """
+    eol = eol_of(raw)
+    body = raw[:len(raw) - len(eol)] if eol else raw
+    if not body.strip():
+        return raw
+    n = body.count(delim) + 1 if '"' not in body else len(parse_record(body, delim))
+    if n > ncols:
+        return None
+    return (body + delim * (ncols - n) + delim
+            + delim.join(cell_text(v, delim, quote_all) for v in values) + eol)
+
+
 def write_updated(src, dst, meta, season, keyfunc, remove_keys, ext_new, add_rows,
-                  removed_path=None, progress=None, marks=None, match=None, sets=None):
+                  removed_path=None, progress=None, marks=None, match=None, sets=None, add_cols=None):
     """src を読みながら、変更を反映した CSV を dst に書く。
 
     remove_keys: 行を除く照合キーの集合
@@ -358,7 +384,11 @@ def write_updated(src, dst, meta, season, keyfunc, remove_keys, ext_new, add_row
     marks:       (列番号, 印の文字列, 照合キーの集合)。その行の列に印を付ける。None なら付けない
     match:       Season 列の値がこの Season のものかを決める関数（read_season と同じ）
     sets:        照合キー -> [(列番号, 値)]。その動画の行の、その列を値に書き換える（DeleteFlag を TRUE にするなど）。
-                 すでにその値（大文字と小文字は区別しない）の行は変えない
+                 すでにその値（大文字と小文字は区別しない）の行は変えない。
+                 値の代わりに関数を渡すと、いまの値から新しい値を決める（関数(いまの値) -> 新しい値）
+    add_cols:    見出しの右端に足す列名のリスト。すべてのレコードの右端に、空欄の列を足す。
+                 足した列の番号（元の列数から順）を sets で指定した行には、その値を入れる。
+                 空の行はそのままにする。見出しより列の多いレコードがあれば、ValueError（書かない）
     変更のないレコードは元のテキストのまま書く。戻り値は件数の辞書。
     """
     season_cf = season.strip().casefold()
@@ -373,7 +403,7 @@ def write_updated(src, dst, meta, season, keyfunc, remove_keys, ext_new, add_row
         removed_path = removed_path + '.part'
     try:
         res = _write_updated(src, dst, meta, season_cf, keyfunc, remove_keys, ext_new, add_rows,
-                             removed_path, progress, size, marks, match, sets)
+                             removed_path, progress, size, marks, match, sets, add_cols)
     except BaseException:
         for p in (dst, removed_path):
             try:
@@ -389,8 +419,11 @@ def write_updated(src, dst, meta, season, keyfunc, remove_keys, ext_new, add_row
 
 
 def _write_updated(src, dst, meta, season_cf, keyfunc, remove_keys, ext_new, add_rows,
-                   removed_path, progress, size, marks=None, match=None, sets=None):
+                   removed_path, progress, size, marks=None, match=None, sets=None, add_cols=None):
     enc, delim, eol = meta['encoding'], meta['delimiter'], meta['eol']
+    add_cols = list(add_cols or ())
+    qa = meta.get('quote_all', False)
+    blank_tail = [''] * len(add_cols)
     i_season, i_station, i_file = meta['i_season'], meta['i_station'], meta['i_file']
     need = max(i_season, i_station, i_file)
     n_removed = n_ext = nrec = n_marked = n_mark_kept = n_set = n_set_kept = 0
@@ -406,7 +439,13 @@ def _write_updated(src, dst, meta, season_cf, keyfunc, remove_keys, ext_new, add
         except StopIteration:
             raise ValueError('CSV が空です')
         # 読み込みのときと同じ規則でレコードを区切る
-        ctx['delim'], ctx['ncols'] = delim, len(parse_record(header_raw, delim))
+        ncols = len(parse_record(header_raw, delim))
+        ctx['delim'], ctx['ncols'] = delim, ncols
+        if add_cols:
+            # 見出しの右端に列名を足す。元の見出しの文字は変えない
+            heol = eol_of(header_raw)
+            header_raw = (header_raw[:len(header_raw) - len(heol)] + delim
+                          + delim.join(cell_text(c, delim, qa) for c in add_cols) + (heol or eol))
         out.write(header_raw)
         last = header_raw
         try:
@@ -414,6 +453,7 @@ def _write_updated(src, dst, meta, season_cf, keyfunc, remove_keys, ext_new, add
                 nrec += 1
                 if progress is not None and nrec % 20000 == 0:
                     progress(fb.tell(), size)
+                tail = blank_tail
                 if season_cf in raw.casefold():
                     fields = parse_record(raw, delim)
                     if len(fields) > need and match(fields[i_season].strip()):
@@ -450,18 +490,42 @@ def _write_updated(src, dst, meta, season_cf, keyfunc, remove_keys, ext_new, add
                                 raw = changed
                                 n_marked += 1
                         for i_set, val in (sets.get(key) or ()) if key is not None else ():
+                            if add_cols and i_set >= ncols:
+                                # 足した列の値: レコードの右端に足すときに入れる
+                                if callable(val):
+                                    val = val('')
+                                if val:
+                                    if tail is blank_tail:
+                                        tail = list(blank_tail)
+                                    tail[i_set - ncols] = val
+                                    n_set += 1
+                                continue
                             if len(fields) <= i_set:
                                 fields += [''] * (i_set + 1 - len(fields))
+                            if callable(val):
+                                val = val(fields[i_set])
                             if fields[i_set].strip().casefold() == val.casefold():
                                 n_set_kept += 1
                                 continue
                             changed = replace_field(raw, delim, i_set, val)
-                            if changed is None:         # 列が足りない行: 列を補って書き直す
-                                fields[i_set] = val
-                                changed = serialize(fields, delim, meta.get('quote_all', False)) + eol_of(raw)
+                            if changed is None:
+                                # 列が足りない行（ほかのプログラムが、列を足す前の形で書き足した行など）:
+                                # 元の文字は変えずに、右端に空欄の列を補ってから値を入れる
+                                e = eol_of(raw)
+                                body = raw[:len(raw) - len(e)] if e else raw
+                                have = len(field_spans(body, delim))
+                                changed = body + delim * (i_set - have + 1) + cell_text(val, delim, qa) + e
                             fields[i_set] = val
                             raw = changed
                             n_set += 1
+                if add_cols:
+                    if raw.count('"') % 2:
+                        raise ValueError('CSV の %d 番目のレコードは、引用符（"）の対応が取れていないので、'
+                                         '列を足せません。CSV のその行を確かめてください。' % nrec)
+                    raw = append_fields(raw, delim, ncols, tail, qa)
+                    if raw is None:
+                        raise ValueError('CSV の %d 番目のレコードは、見出し（%d 列）より列が多いので、'
+                                         '列を足せません。CSV のその行を確かめてください。' % (nrec, ncols))
                 out.write(raw)
                 last = raw
         finally:
@@ -476,13 +540,16 @@ def _write_updated(src, dst, meta, season_cf, keyfunc, remove_keys, ext_new, add
             'marked': n_marked, 'mark_kept': n_mark_kept, 'set': n_set, 'set_kept': n_set_kept}
 
 
-def compare_rewrite(old_path, new_path, meta, allowed, progress=None):
+def compare_rewrite(old_path, new_path, meta, allowed, progress=None, add_cols=None):
     """書き換えた CSV を、元の CSV と 1 レコードずつ見比べる。書き換えの処理とは別の手順で確かめるためのもの。
 
     allowed(元の行の列の値) は、その行で変えてよい列番号の集合を返す（変更の対象でない行では空の集合）。
+    add_cols は、見出しの右端に足したはずの列名。足した列は、元の値が空欄だったものとして見比べる
+    （変えてよい行でなければ、空欄でなければならない）。
     次のどれかに当たれば ValueError を出す。
     - 元のレコードが、新しい CSV で欠けている、順序が違う
     - 変えてよい列のほかが違う
+    - 列を足したとき: 列の数が合わない、元の文字が変わっている、空の行が変わっている
     戻り値は {'records': 元のレコード数, 'changed': [(レコード番号, 列番号, 元の値, 新しい値, 新しい行の列の値)],
     'added': [末尾に足されたレコードの列の値]}。
     """
@@ -499,11 +566,17 @@ def compare_rewrite(old_path, new_path, meta, allowed, progress=None):
             ha, hb = next(ia), next(ib)
         except StopIteration:
             raise ValueError('CSV が空です')
+        add_cols = list(add_cols or ())
+        k_add = len(add_cols)
         ncols = len(parse_record(ha, delim))
         ca['delim'] = cb['delim'] = delim
-        ca['ncols'] = cb['ncols'] = ncols
+        ca['ncols'], cb['ncols'] = ncols, ncols + k_add
         prev_a = ha
-        if ha != hb and ha.rstrip('\r\n') != hb.rstrip('\r\n'):
+        if k_add:
+            if parse_record(hb, delim) != parse_record(ha, delim) + add_cols \
+                    or not hb.startswith(ha.rstrip('\r\n')):
+                raise ValueError('見出しの行が、元の見出しに列を足したものになっていません')
+        elif ha != hb and ha.rstrip('\r\n') != hb.rstrip('\r\n'):
             raise ValueError('見出しの行が元の CSV と違います')
         for ra in ia:
             n += 1
@@ -514,6 +587,28 @@ def compare_rewrite(old_path, new_path, meta, allowed, progress=None):
             except StopIteration:
                 raise ValueError('元の CSV の %d 番目のレコードから後ろが、新しい CSV にありません' % n)
             prev_a = ra
+            if k_add:
+                body_a = ra.rstrip('\r\n')
+                if not body_a.strip():
+                    if rb != ra:
+                        raise ValueError('%d 番目のレコード（空の行）が変わっています' % n)
+                    continue
+                xa, xb = parse_record(ra, delim), parse_record(rb, delim)
+                if len(xa) > ncols or len(xb) != ncols + k_add:
+                    raise ValueError('%d 番目のレコードの列の数が合いません' % n)
+                ok = allowed(xa)
+                xa = xa + [''] * (len(xb) - len(xa))
+                old_part_changed = False
+                for i, (va, vb) in enumerate(zip(xa, xb)):
+                    if va != vb:
+                        if i not in ok:
+                            raise ValueError('%d 番目のレコードの、変えてはいけない列（%d 列目）が変わっています' % (n, i + 1))
+                        changed.append((n, i, va, vb, xb))
+                        if i < ncols:
+                            old_part_changed = True
+                if not old_part_changed and not rb.startswith(body_a):
+                    raise ValueError('%d 番目のレコードの、元の文字が変わっています' % n)
+                continue
             if ra == rb:
                 continue
             xa, xb = parse_record(ra, delim), parse_record(rb, delim)

@@ -77,7 +77,7 @@ def main():
     # 同期の確認用: 2 台に分かれた NAS、退避先の HDD、DeleteFlag 列のある CSV
     sy = test_sync.build(os.path.join(base, 'sync'))
     port = free_port()
-    env = dict(os.environ, TRAPMATCH_NO_OPEN='1', PYTHONIOENCODING='utf-8', TRAPMATCH_VOLUMES='T03H05=%s' % sy['bk'])
+    env = dict(os.environ, TRAPMATCH_NO_OPEN='1', PYTHONIOENCODING='utf-8', TRAPMATCH_VOLUMES=test_sync.volumes(sy))
     proc = subprocess.Popen([sys.executable, os.path.join(ROOT, 'app.py'), '--port', str(port),
                              '--data-dir', os.path.join(base, 'data'), '--no-browser', '--allow-quit'], env=env)
     c = Client(port)
@@ -553,6 +553,18 @@ def main():
             page.wait_for_selector('#modalBox tr[data-i="1"] textarea')
             check(page.input_value('#modalBox tr[data-i="1"] [data-k="path"]') == sy['nas_y'] + '\n' + sy['nas_z'],
                   '設定の窓で、NAS の 2 つの場所が 1 行ずつ出る')
+            check(page.input_value('#modalBox tr[data-i="0"] [data-k="col"]') == 'HDD'
+                  and page.input_value('#modalBox tr[data-i="1"] [data-k="col"]') == 'NAS'
+                  and page.locator('#modalBox tr[data-i="2"] [data-k="col"]').count() == 0
+                  and 'ボリューム名' in page.inner_text('#modalBox'),
+                  '設定の窓で、保存場所を書く CSV の列の名前が出る（HDD と NAS。CSV にはない）')
+            page.screenshot(path=os.path.join(out, '16a_settings_place_columns.png'), full_page=True)
+            page.fill('#modalBox tr[data-i="0"] [data-k="col"]', 'Station')
+            page.click('#modalBox [data-act="save"]')
+            page.wait_for_selector('.toast, #toast')
+            page.wait_for_timeout(300)
+            check(page.locator('#modalBox [data-act="save"]').count() == 1 and c.get('/api/state')[1]['config']['sources'][0]['col'] == 'HDD',
+                  'CSV のほかの列と同じ名前は、保存されない')
             page.keyboard.press('Escape')
             page.fill('#season', test_sync.S)
             page.click('#btnScan')
@@ -607,17 +619,25 @@ def main():
             page.wait_for_selector('#exSyncBox [data-ex="sync"]')
             box = page.inner_text('#exSyncBox')
             backup = os.path.join(sy['bk'], 'DeleteBackup')
-            check('行を足す 2 本（残す 1、削除する 1）' in page.inner_text('#syCsvN') and 'DeleteFlag を TRUE にする 3 本（4 行）' in box,
+            check('行を足す 2 本（残す 1、削除する 1）' in page.inner_text('#syCsvN') and 'DeleteFlag を TRUE にする 2 本（3 行）' in box,
                   '同期の欄に、CSV に行う変更の件数が出る（%s）' % page.inner_text('#syCsvN'))
+            check('どの保存場所にも動画がない行の動画が 2 本' in box and '「削除する」と判断してある 1 本も同じ' in box,
+                  '失われた動画の行は、そのまま残すと出る')
+            check(page.is_checked('#syPlaces') and page.inner_text('#syPlacesN') == 'HDD 列に「T01H03」、NAS 列に「Z」'
+                  and 'HDD、NAS 列はまだないので、CSV の右端に作ります' in box,
+                  '同期の欄に、保存場所の列に書く値が出る（%s）' % page.inner_text('#syPlacesN'))
             check('NAS へ 2 本' in page.inner_text('#syCopyN') and 'HDD へ 2 本' in page.inner_text('#syCopyN'), 'コピーの本数が、コピー先ごとに出る')
             check('HDD から 2 本' in page.inner_text('#syMoveN') and 'NAS から 4 本' in page.inner_text('#syMoveN') and backup in box,
                   '退避先へ移す本数と、退避先の場所が出る')
             check('まだ判断していない動画の行も足す' in box and not page.is_checked('#syUndecided'), '未判断の動画の行は、選んだときだけ足す')
+            check('HDD に Station のフォルダがない動画が 1 本（1 Station）あります' in box, 'Station のフォルダを新しく作るコピーは、前もって知らせる')
             page.click('#exSyncBox [data-ex="sync"]')
             page.wait_for_selector('#exSyncConfirm')
             ctext = page.inner_text('#exSyncConfirm')
-            check('2 行を足し、4 行の DeleteFlag を TRUE にします' in ctext and '動画 4 本をコピーします' in ctext
+            check('2 行を足し、3 行の DeleteFlag を TRUE にします' in ctext and '動画 4 本をコピーします' in ctext
                   and '動画 6 本を、退避先' in ctext, '実行の前に、行う内容の確認が出る')
+            check('HDD 列に「T01H03」、NAS 列に「Z」と書きます' in ctext and 'CSV のすべての行に列が増えます' in ctext,
+                  '確認に、保存場所の列を作って書くことが出る')
             check(test_sync.tree_hashes(sy['hdd'], sy['nas_y'], sy['nas_z']) == files_before
                   and open(sy['csv'], 'rb').read() == csv_before and not os.path.exists(backup), '確認の段階では、まだ何も変わらない')
             page.screenshot(path=os.path.join(out, '17_sync_confirm.png'), full_page=True)
@@ -630,9 +650,12 @@ def main():
             page.wait_for_function("document.getElementById('syCopyN') && document.getElementById('syCopyN').textContent === '0 本'")
             outt = page.inner_text('#exSyncOut')
             check('同期が終わりました' in outt and 'コピー 4 本、退避先へ移動 6 本' in outt
-                  and '2 行を足し（うち DeleteFlag が TRUE のもの 1 行）、4 行の DeleteFlag を TRUE にしました' in outt
+                  and '2 行を足し（うち DeleteFlag が TRUE のもの 1 行）、3 行の DeleteFlag を TRUE にしました' in outt
                   and 'そろったことを確かめました' in outt and '同期の記録' in outt and '書き込む前の CSV の控え' in outt,
                   '同期の結果、記録、控えが出る')
+            check('保存場所の列: HDD（T01H03 8 本、なし 5 本）、NAS（Z 8 本、なし 5 本）。14 行に書きました（HDD、NAS 列を CSV の右端に作りました）' in outt
+                  and '保存場所の列を書く前の CSV の控え' not in outt,
+                  '同期の結果に、保存場所の列に書いた内容が出る（控えは 1 つ）: %s' % outt)
             Z = lambda n: os.path.join(sy['nas_z'], test_sync.S, ST1, n)       # noqa: E731
             B = lambda n: os.path.join(backup, test_sync.S, ST1, n)            # noqa: E731
             check(os.path.isfile(Z('IMG_0002.AVI')) and not os.path.exists(Z('IMG_0005.AVI'))
@@ -642,8 +665,15 @@ def main():
             lines = open(sy['csv'], encoding='cp932', newline='').read().split('\n')
             i_del = test_sync.REAL_HEADER.split(',').index('DeleteFlag')
             flags = sorted(x.split(',')[3] for x in lines if x.startswith(test_sync.S) and x.split(',')[i_del] == 'TRUE')
-            check(flags == ['IMG_0005.AVI', 'IMG_0005.AVI', 'IMG_0006.AVI', 'IMG_0008.AVI', 'IMG_0010.AVI'],
+            check(flags == ['IMG_0005.AVI', 'IMG_0005.AVI', 'IMG_0006.AVI', 'IMG_0008.AVI'],
                   'CSV の DeleteFlag が TRUE になり、行は消えない（%s）' % flags)
+            lost = [x for x in lines if ',IMG_0010.AVI,' in x]
+            check(len(lost) == 1 and lost[0].split(',')[i_del] == 'FALSE' and lost[0].endswith(',NA,NA'),
+                  '失われた動画（削除すると判断）の行は残り、DeleteFlag は FALSE のまま（%s）' % lost)
+            check(lines[0].endswith(',Species,HDD,NAS') and [x for x in lines if ',IMG_0002.AVI,' in x][0].endswith(',T01H03,Z')
+                  and [x for x in lines if ',IMG_0005.AVI,' in x][0].endswith(',NA,NA')
+                  and all(x.endswith(',,') for x in lines if x.startswith('N250103,')),
+                  'CSV の右端に HDD と NAS の列ができ、動画がある場所が入る')
             page.screenshot(path=os.path.join(out, '18_sync_done.png'), full_page=True)
             page.keyboard.press('Escape')
             page.wait_for_timeout(600)
@@ -656,7 +686,7 @@ def main():
             page.check('#fMismatch')
             page.wait_for_timeout(400)
             left = page.evaluate("TM.S.view.map(i => TM.S.rows[i]).filter(r => !TM.S.ctx.get(r.id)).map(r => r.stem)")
-            check(sorted(left) == ['IMG_0009', 'IMG_0011'], '不一致として残るのは、CSV にしかない動画と未判断の動画だけ（%s）' % left)
+            check(sorted(left) == ['IMG_0009', 'IMG_0010', 'IMG_0011'], '不一致として残るのは、CSV にしかない動画と未判断の動画だけ（%s）' % left)
             page.screenshot(path=os.path.join(out, '19_after_sync.png'))
             # この節の試験用の動画は再生できないデータなので、読み込みの失敗は数えない
             logs[n_logs:] = [ln for ln in logs[n_logs:] if 'Failed to load resource' not in ln and not ln.startswith('http ')]

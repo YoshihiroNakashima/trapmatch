@@ -427,7 +427,9 @@ def test_export_result_and_plan(tree, tmp_path):
     sm = plan['summary']
     assert sm['copy']['NAS'][0] == 2 and sm['move']['NAS'][0] == 2 and sm['skip'] == {'正とするファイルが選ばれていません': 1}
     assert (plan['csv']['add_keep'], plan['csv']['add_delete'], plan['csv']['flag']) == (1, 1, 0)
-    assert [a[0] for a in by['']] == ['CSV に行を追加（残す）', 'CSV に行を追加（削除する。DeleteFlag は TRUE）']
+    assert [a[0] for a in by['']] == ['CSV に行を追加（残す）', 'CSV に行を追加（削除する。DeleteFlag は TRUE）',
+                                      'CSV の行をそのまま残す（どの保存場所にも動画がない）',
+                                      'CSV の HDD 列に保存場所を書く', 'CSV の NAS 列に保存場所を書く']
     # 退避先の HDD が見つからないときも、一覧は書き出せる（退避先は仮の名前で示す）
     cfg = store.config()
     cfg['settings']['backup_volume'] = 'T03H05'
@@ -1155,12 +1157,14 @@ def test_csv_only_kept_rows_are_marked(tmp_path):
     res = tm_core.export_csv(store, S, {'mark': False}, tm_core.Job('x', S))
     assert res['marked'] == 0 and res['mark_items'] == 0
     assert 'csvのみ' not in open(res['path'], encoding='cp932', newline='').read()
-    # 同期の計画では、印を付ける動画と、DeleteFlag を TRUE にする動画（削除すると判断した行）として数える
+    # 同期の計画では、印を付ける動画として数える。CSV にしかない動画は、削除すると判断してあっても
+    # DeleteFlag を TRUE にしない（行をそのまま残す）
     plan = tm_sync.export_plan(store, S)
-    assert (plan['csv']['mark'], plan['csv']['flag'], plan['csv']['mark_col']) == (3, 1, 'Remarks')
+    assert (plan['csv']['mark'], plan['csv']['flag'], plan['csv']['mark_col']) == (3, 0, 'Remarks')
+    assert (plan['csv']['lost'], plan['csv']['lost_delete']) == (6, 1)
     rows = [r for r in csv.reader(open(plan['path'], encoding='utf-8-sig', newline='')) if r[0].startswith('CSV')]
-    assert [(r[0], r[6]) for r in rows if '追加' not in r[0]] == [
-        ('CSV の DeleteFlag を TRUE にする', '1 本'), ('CSV の行に印を付ける', '3 本')]
+    assert [(r[0], r[6]) for r in rows if '追加' not in r[0] and '保存場所を書く' not in r[0]] == [
+        ('CSV の行に印を付ける', '3 本'), ('CSV の行をそのまま残す（どの保存場所にも動画がない）', '6 本')]
 
 
 def test_mark_is_idempotent_and_configurable(tmp_path):

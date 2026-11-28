@@ -5,6 +5,9 @@
 - 「削除する」と判断した動画: 退避先（HDD の DeleteBackup フォルダ）へ、Season からの階層を保ったまま移し、
   元のフォルダからは消す。
 - CSV: 現存する動画の行を足し、「削除する」と判断した動画の行の DeleteFlag を TRUE にする（tm_core.csv_apply）。
+  どの保存場所にも動画がない行（失われた動画）は、そのまま残す（DeleteFlag も変えない）。
+- CSV の保存場所の列: 動画がどの保存場所にあるか（HDD はボリューム名、NAS はドライブ文字）を、
+  走査をやり直した結果から書く（write_places）。
 
 守ること:
 - コピーは上書きしない。一時的な名前で書き、大きさを確かめてから本来の名前にする。更新日時は元のままにする。
@@ -20,8 +23,10 @@ import os
 import re
 import shutil
 import stat
+from datetime import datetime
 
 import tm_core
+import tm_csv
 
 CHUNK = 1 << 20
 PART = '.trapmatch-part'       # コピーの途中のファイルに付ける名前
@@ -124,6 +129,118 @@ def backup_location(settings):
     return os.path.join(base, folder), None
 
 
+# ---------------------------------------------------------------- 保存場所の名前（CSV に書く値）
+
+def _under(path, base):
+    p = os.path.normcase(os.path.abspath(path))
+    b = os.path.normcase(os.path.abspath(base)).rstrip('\\/')
+    return p == b or p.startswith(b + os.sep) or (os.altsep is not None and p.startswith(b + os.altsep))
+
+
+def place_label(root):
+    """フォルダがあるドライブを、CSV に書く名前にする。分からなければ ''。
+
+    - 外付けや内蔵のドライブ（HDD）: ボリューム名（エクスプローラーでドライブ名の前に出る名前）
+    - ネットワークドライブ（NAS）: ドライブ文字（Y:\\PRM_N なら Y）
+    - ドライブ文字のない共有フォルダ: \\\\サーバー\\共有名
+    試験用に、環境変数 TRAPMATCH_VOLUMES があれば、その「名前=パス」の対応を使う。
+    """
+    if os.environ.get('TRAPMATCH_VOLUMES') is not None:
+        best = ('', '')
+        for name, base in list_volumes().items():
+            if _under(root, base) and len(base) > len(best[1]):
+                best = (name, base)
+        return best[0]
+    p = os.path.abspath(root)
+    if os.name == 'nt':
+        drive = os.path.splitdrive(p)[0]
+        if drive.startswith('\\\\'):
+            return drive                     # \\\\サーバー\\共有名
+        if not re.match(r'^[A-Za-z]:$', drive):
+            return ''
+        import ctypes
+        k32 = ctypes.windll.kernel32
+        old = k32.SetErrorMode(1)
+        try:
+            top = drive + '\\'
+            if k32.GetDriveTypeW(ctypes.c_wchar_p(top)) == 4:        # ネットワークドライブ
+                return drive[0].upper()
+            buf = ctypes.create_unicode_buffer(261)
+            if k32.GetVolumeInformationW(ctypes.c_wchar_p(top), buf, 261, None, None, None, None, 0):
+                return buf.value.strip()
+            return ''
+        finally:
+            k32.SetErrorMode(old)
+    while p and not os.path.ismount(p):
+        q = os.path.dirname(p)
+        if q == p:
+            break
+        p = q
+    return os.path.basename(p.rstrip('/'))
+
+
+def place_columns(store, meta):
+    """保存場所の列（CSV に、動画がどの保存場所にあるかを書く列）の一覧。走査に使ったフォルダ型の保存場所ごとに 1 つ。
+
+    [{'id', 'name', 'col', 'labels': {場所の番号: 名前}, 'found': [この Season がある場所の名前],
+      'note': 書かない理由（書くなら ''）}]
+    labels は、その保存場所のすべての場所（走査のときに、すべてつながっていることを確かめてある）の名前。
+    列の名前が空の保存場所は含めない。書かない保存場所の列は、すでに入っている値をそのままにする。
+    """
+    cols = {s['id']: s.get('col', '') for s in store.config()['sources'] if s['type'] == 'folder'}
+    info = meta.get('info') or {}
+    if 'season_roots' not in info:
+        return []                   # 0.4.0 以前の走査結果: Season がどの場所にあるかの記録がない（走査のやり直しが要る）
+    enc = tm_csv.text_encoding((meta.get('csv') or {}).get('encoding') or 'utf-8')
+    out = []
+    for s in meta['sources']:
+        if s['type'] != 'folder' or not cols.get(s['id']):
+            continue
+        e = {'id': s['id'], 'name': s['name'], 'col': cols[s['id']], 'labels': {}, 'found': [], 'note': ''}
+        pairs = (info.get('season_roots') or {}).get(s['id']) or []
+        ps = tm_core.roots(s)
+        if not pairs:
+            # 別の HDD をつないでいるときなど。この保存場所については何も分からないので、列に触れない
+            e['note'] = 'この Season のフォルダがないので、書きません（すでに入っている値は、そのままにします）'
+        for ri in (range(len(ps)) if pairs else ()):
+            label = place_label(ps[ri]) if os.path.isdir(ps[ri]) else ''
+            if not label:
+                e['note'] = ('%s があるドライブの名前を読めないので、書きません（HDD には、ボリューム名を付けてください）'
+                             % (ps[ri] if ri < len(ps) else s['name']))
+                break
+            try:
+                label.encode(enc)
+            except UnicodeEncodeError:
+                e['note'] = '名前「%s」が CSV の文字コードで表せないので、書きません' % label
+                break
+            e['labels'][ri] = label
+        if not e['note']:
+            e['found'] = [e['labels'][ri] for ri in sorted(set(p[0] for p in pairs))]
+        out.append(e)
+    return out
+
+
+def place_value(old, present, attached):
+    """保存場所の列の新しい値を決める。
+
+    old:      いま入っている値（T01H03、Y/Z、NA、空欄など。複数は / で区切る）
+    present:  今回の走査で、この動画があった場所の名前
+    attached: 今回の走査で確かめた場所の名前すべて（その保存場所の、つながっているドライブ）
+    確かめた場所については、あれば名前を入れ、なければ名前を除く。確かめていない場所の名前
+    （Season が複数の HDD に分かれていて、別の HDD をつないだときに書いた名前）は、そのまま残す。
+    どこにもなければ NA。
+    """
+    checked = set(x.casefold() for x in attached)
+    names = {}
+    for x in old.split('/'):
+        x = x.strip()
+        if x and x.casefold() != tm_core.PLACE_ABSENT.casefold() and x.casefold() not in checked:
+            names.setdefault(x.casefold(), x)
+    for x in present:
+        names[x.casefold()] = x
+    return '/'.join(names[k] for k in sorted(names)) or tm_core.PLACE_ABSENT
+
+
 # ---------------------------------------------------------------- 計画
 
 def build_plan(store, season):
@@ -150,7 +267,10 @@ def build_plan(store, season):
     if 'season_roots' not in info:
         raise ValueError('この Season は、以前の版で走査した結果です。「走査」をやり直してから実行してください。')
     ops, skips = [], []
-    summary = {'copy': {}, 'move': {}, 'skip': {}, 'undecided': 0, 'keep': 0, 'delete': 0}
+    # new_station: コピー先に Station フォルダがなく、新しく作ることになるコピー。保存場所の名前 -> [本数, Station の数]
+    # （Season が複数の HDD に分かれているときは、別の HDD にある Station かもしれないので、画面で知らせる）
+    summary = {'copy': {}, 'move': {}, 'skip': {}, 'undecided': 0, 'keep': 0, 'delete': 0, 'new_station': {}}
+    new_stations = {}
 
     def skip(it, reason, where=''):
         skips.append({'station': it['station'], 'stem': it['stem'], 'reason': reason, 'where': where})
@@ -222,6 +342,11 @@ def build_plan(store, season):
                     op = base(it, 'copy', src, f, '欠けを補う')
                     op.update(dst_id=s['id'], dst_name=s['name'], dst=dst)
                     add(op)
+                    if it['station'].casefold() not in ((info.get('station_dirs') or {}).get(s['id']) or {}):
+                        new_stations.setdefault(s['name'], set()).add(it['station'].casefold())
+                        c = summary['new_station'].setdefault(s['name'], [0, 0])
+                        c[0] += 1
+                        c[1] = len(new_stations[s['name']])
                 elif pick is not None:
                     for g in fl:
                         if s['id'] == src['id'] and g is f:
@@ -256,13 +381,19 @@ def csv_counts(store, season, undecided_rows=False, mark=True):
         cols = [h.strip().casefold() for h in csv_meta['header']]
         has_delflag = 'deleteflag' in cols
         i_mark = tm_core.mark_column(csv_meta, cfg['settings']) if mark else -1
+        # lost: どの保存場所にも動画がない行の動画（失われた動画。削除済みを除く）。行は変えずに残す。
+        # lost_delete は、そのうち「削除する」と判断してあるもの（DeleteFlag は変えない）
         out = {'add_keep': 0, 'add_delete': 0, 'add_undecided': 0, 'flag': 0, 'flag_rows': 0, 'mark': 0,
-               'has_delflag': has_delflag, 'path': csv_meta['path']}
+               'lost': 0, 'lost_delete': 0, 'has_delflag': has_delflag, 'path': csv_meta['path']}
         for decision, files_json, csv_json in con.execute('SELECT decision, files, csv FROM items'):
             has_video = any(json.loads(files_json).values())
             if csv_json:
                 cj = json.loads(csv_json)
-                if decision == 'delete' and has_delflag and tm_core.csv_tags(cj, csv_meta)[1] != tm_core.DF_TRUE:
+                is_true = tm_core.csv_tags(cj, csv_meta)[1] == tm_core.DF_TRUE
+                if not has_video and not (has_delflag and is_true):
+                    out['lost'] += 1
+                    out['lost_delete'] += decision == 'delete'
+                if decision == 'delete' and has_video and has_delflag and not is_true:
                     out['flag'] += 1
                     out['flag_rows'] += cj.get('n', 1)
                 elif decision == 'keep' and not has_video and i_mark >= 0 and cfg['settings'].get('mark_text'):
@@ -351,15 +482,22 @@ def sync_counts(store, season):
     except ValueError as e:
         blocks.append('%s' % e)
     backup, why = backup_location(settings)
-    summary = plan['summary'] if plan else {'copy': {}, 'move': {}, 'skip': {}, 'undecided': 0}
+    summary = plan['summary'] if plan else {'copy': {}, 'move': {}, 'skip': {}, 'undecided': 0, 'new_station': {}}
     n_move = sum(v[0] for v in summary['move'].values())
     space = space_needs(plan, backup, {}) if plan and not blocks else []
     used = meta['sources']
     offline = sorted(tm_core.offline_roots(used))
+    places = None
+    if meta.get('csv'):
+        have = [h.strip().casefold() for h in meta['csv']['header']]
+        places = {'absent': tm_core.PLACE_ABSENT, 'rows': meta['csv'].get('rows', 0),
+                  'cols': [{'name': c['name'], 'col': c['col'], 'note': c['note'],
+                            'labels': c['found'],
+                            'exists': c['col'].casefold() in have} for c in place_columns(store, meta)]}
     return {
         'summary': summary, 'ops': len(plan['ops']) if plan else 0,
         'skips': (plan['skips'][:50] if plan else []),
-        'csv': csv_counts(store, season),
+        'csv': csv_counts(store, season), 'places': places,
         'backup': backup or '', 'backup_error': (why or '') if n_move else '',
         'backup_volume': settings.get('backup_volume', ''), 'backup_folder': settings.get('backup_folder', ''),
         'space': space, 'offline': offline, 'blocks': blocks,
@@ -532,13 +670,16 @@ def run_sync(store, season, opts, job):
     """同期を実行する。
 
     opts: csv（CSV を更新する）、copy（残す動画をコピーする）、move（削除する動画を退避先へ移す）、
-          undecided_rows（未判断の動画の行も CSV に足す）、mark（CSV にしかない動画の行に印を付ける）
-    順序: CSV の更新 → 動画のコピーと移動 → 走査のやり直し。
+          undecided_rows（未判断の動画の行も CSV に足す）、mark（CSV にしかない動画の行に印を付ける）、
+          places（CSV の保存場所の列に、動画がどこにあるかを書く。csv を外したときは書かない）
+    順序: CSV の更新 → 動画のコピーと移動 → 走査のやり直し → CSV の保存場所の列。
     CSV を先にするのは、行に書く撮影日時を、動画が元の場所にあるうちに読むため。
+    保存場所の列を最後にするのは、コピーと移動が済んだあとの、実際の所在を書くため。
     """
     do_csv = bool(opts.get('csv', True))
     do_copy = bool(opts.get('copy', True))
     do_move = bool(opts.get('move', True))
+    do_places = do_csv and bool(opts.get('places', True))
     cfg = store.config()
     settings = cfg['settings']
     plan = build_plan(store, season)
@@ -546,6 +687,8 @@ def run_sync(store, season, opts, job):
     if tm_core.sources_changed(cfg, meta):
         raise ValueError('保存場所の登録が、走査のあとに変わっています。「走査」をやり直してから実行してください。')
     used = meta['sources']
+    do_places = do_places and bool(meta.get('csv')) and any(
+        s.get('col') for s in cfg['sources'] if s['type'] == 'folder' and s['id'] in set(x['id'] for x in used))
     ops = [op for op in plan['ops'] if (op['act'] == 'copy' and do_copy) or (op['act'] == 'move' and do_move)]
     # 置き換えのコピーは、その前の移動を行うときだけ行う
     todo = set(op['n'] for op in ops)
@@ -573,7 +716,8 @@ def run_sync(store, season, opts, job):
 
     res = {'season': meta['season'], 'csv': None, 'copied': 0, 'moved': 0, 'already': 0, 'skipped': 0, 'failed': 0,
            'partial': 0, 'bytes': 0, 'planned': len(ops), 'plan_skips': len(plan['skips']), 'cancelled': False,
-           'backup': backup or '', 'report': '', 'rescan_error': '', 'remaining': None, 'problems': []}
+           'backup': backup or '', 'report': '', 'rescan_error': '', 'remaining': None, 'problems': [],
+           'places': None}
 
     # 1. CSV
     if do_csv and meta.get('csv'):
@@ -660,14 +804,225 @@ def run_sync(store, season, opts, job):
     except OSError as e:
         res['report_error'] = '%s' % e
 
-    # 4. 走査をやり直して、作業状態を保存場所のいまの状態に合わせる
-    if ops:
+    # 4. 走査をやり直して、作業状態を保存場所のいまの状態に合わせる。
+    #    保存場所の列を書くときは、動画の操作がなくても走査をやり直す（いまの実際の所在を書くため）
+    if ops or (do_places and not res['cancelled']):
         try:
             tm_core.run_scan(store, season, job)
             left = build_plan(store, season)
             res['remaining'] = {'ops': len(left['ops']), 'skips': len(left['skips'])}
         except Exception as e:  # noqa: BLE001  コピーと移動は済んでいるので、結果は返す
             res['rescan_error'] = '%s' % e
+
+    # 5. CSV の保存場所の列（中止したときと、走査をやり直せなかったときは書かない）
+    if do_places:
+        if res['cancelled']:
+            res['places'] = {'error': '中止したので、保存場所の列は書いていません。'}
+        elif res['rescan_error']:
+            res['places'] = {'error': '走査をやり直せなかったので、保存場所の列は書いていません。'}
+        else:
+            first = res['csv'] or {}
+            reuse = ((first['backup'], first['new_size'], first['new_mtime'])
+                     if first.get('backup_new') and first.get('new_mtime') is not None else None)
+            try:
+                res['places'] = write_places(store, season, job, reuse)
+            except Exception as e:  # noqa: BLE001  ここまでの操作は済んでいるので、結果は返す
+                res['places'] = {'error': '%s' % e}
+    return res
+
+
+def write_places(store, season, job, reuse_backup=None):
+    """CSV の保存場所の列に、動画がいまどの保存場所にあるかを書く。
+
+    値は、走査の結果（呼ぶ前にやり直しておく）と、いま入っている値から決める（place_value）。
+    - その保存場所に動画がある行: 場所の名前（HDD はボリューム名、NAS はドライブ文字）
+    - 動画がない行: NA（tm_core.PLACE_ABSENT）
+    - 今回つないでいない HDD の名前が入っている行: その名前は残す（Season が複数の HDD に分かれているとき）
+    - ほかの Season の行、Station か File が空欄の行: 変えない（列を足すときは空欄）
+    この Season のフォルダがない保存場所と、名前を読めない保存場所の列は、書かない（入っている値はそのまま）。
+    列がなければ、CSV の右端に足す（すべてのレコードの右端に、空欄の列が増える）。
+    新しい CSV を別の名前で書き、元の CSV と 1 レコードずつ見比べてから置き換える。変わる値がなければ、何も書かない。
+
+    reuse_backup: この同期の中で先に作った控え (パス, そのあとの CSV の大きさ, 更新日時)。
+                  CSV がそのときのままなら、控えをもう 1 つは作らない。
+    """
+    def load():
+        con = store.connect(season)
+        try:
+            return tm_core.get_meta(con)
+        finally:
+            con.close()
+
+    meta = load()
+    res = {'columns': [], 'new_columns': [], 'skipped': [], 'values': {}, 'items': 0, 'fields': 0, 'records': 0,
+           'replaced': 0, 'rewritten': False, 'backup': '', 'backup_new': False, 'record_changes': '',
+           'absent': tm_core.PLACE_ABSENT, 'error': '', 'refresh_error': ''}
+    if not meta.get('csv'):
+        return res
+    if tm_core.csv_changed(meta['csv']):
+        tm_core.run_scan(store, season, job, csv_only=True)
+        meta = load()
+    csv_meta = meta['csv']
+    cols = place_columns(store, meta)
+    res['skipped'] = [{'name': c['name'], 'col': c['col'], 'note': c['note']} for c in cols if c['note']]
+    active = [c for c in cols if not c['note']]
+    if not active:
+        return res
+    header = csv_meta['header']
+    n_old = len(header)
+    have = {}
+    for i, h in enumerate(header):
+        have.setdefault(h.strip().casefold(), i)
+    new_cols = []
+    for c in active:
+        i = have.get(c['col'].casefold())
+        if i is None:
+            i = n_old + len(new_cols)
+            new_cols.append(c['col'])
+        c['i'] = i
+    sets = {}               # 照合キー -> [(列番号, いまの値から新しい値を決める関数)]
+    values = {c['col']: {} for c in active}     # 列 -> {今回あった場所の名前（なければ NA）: 動画の数}
+    funcs = {}
+
+    def setter(c, names):
+        # 同じ列、同じ所在の動画は、同じ関数を使う（いまの値ごとの結果を覚えておく）
+        f = funcs.get((c['i'], names))
+        if f is None:
+            attached = list(c['labels'].values())
+            memo = {}
+
+            def f(old, names=names, attached=attached, memo=memo):
+                if old not in memo:
+                    memo[old] = place_value(old, names, attached)
+                return memo[old]
+            funcs[(c['i'], names)] = f
+        return f
+
+    con = store.connect(season)
+    try:
+        for it in tm_core._iter_items(con):
+            if not it['csv']:
+                continue
+            pairs = []
+            for c in active:
+                names = tuple(sorted(set(c['labels'].get(f[5] if len(f) > 5 else 0, '')
+                                         for f in it['files'].get(c['id']) or [])))
+                if '' in names:
+                    continue            # 名前の分からない場所にある（走査のあとに設定が変わったなど）: 書かない
+                pairs.append((c['i'], setter(c, names)))
+                shown = '/'.join(names) or tm_core.PLACE_ABSENT
+                values[c['col']][shown] = values[c['col']].get(shown, 0) + 1
+            if pairs:
+                sets[it['key']] = pairs
+    finally:
+        con.close()
+    res.update(columns=[c['col'] for c in active], items=len(sets), values=values)
+    if not sets:
+        return res
+
+    path = csv_meta['path']
+    ignore_ext = meta.get('ignore_ext', True)
+    exts = set(meta.get('exts') or [])
+    i_season, i_station, i_file = csv_meta['i_season'], csv_meta['i_station'], csv_meta['i_file']
+    need = max(i_season, i_station, i_file)
+    match = tm_core.season_matcher(meta)
+    idx = set(c['i'] for c in active)
+
+    def keyfunc(station, filefield):
+        fname = tm_core.basename_any(filefield.strip())
+        if not station.strip() or not fname:
+            return None, '', ''
+        return tm_core.make_key(station, fname, ignore_ext, exts)
+
+    def allowed(fields):
+        if len(fields) <= need or not match(fields[i_season].strip()):
+            return ()
+        return idx if keyfunc(fields[i_station], fields[i_file])[0] in sets else ()
+
+    def prog(pos, size):
+        job.update(done=int(100.0 * pos / max(1, size)))
+
+    changed_msg = ('CSV が、読み込んだあとにほかのプログラムで変更されました。保存場所の列は書いていません。'
+                   'もう一度実行してください。')
+    tmp = path + '.trapmatch-new'
+    try:
+        job.update(phase='保存場所の列を書いた CSV を作成中', done=0, total=100)
+        w = tm_csv.write_updated(path, tmp, csv_meta, meta['season'], keyfunc, set(), {}, [], None, prog,
+                                 None, match, sets, add_cols=new_cols)
+        if not w['set']:
+            os.remove(tmp)              # すでに書いてあるとおり: 何も変えない（控えも作らない）
+            return res
+        job.update(phase='書き換えた内容を確かめ中', done=0, total=100)
+        cmp = tm_csv.compare_rewrite(path, tmp, csv_meta, allowed, prog, add_cols=new_cols)
+        problems = []
+        if cmp['records'] != w['records']:
+            problems.append('レコードの数が合いません')
+        if cmp['added']:
+            problems.append('末尾に行が増えています')
+        if len(cmp['changed']) != w['set']:
+            problems.append('書き換えた値の数が合いません')
+        for _n, i, old, new, fields in cmp['changed']:
+            f = dict(sets.get(keyfunc(fields[i_station], fields[i_file])[0]) or ()).get(i)
+            if f is None or f(old) != new:
+                problems.append('書いた値が、書くはずの値と違う行があります')
+                break
+        if problems:
+            raise ValueError('保存場所の列を書いた CSV を元の CSV と見比べたところ、想定と違いました（%s）。'
+                             'CSV は変更していません。' % '、'.join(problems))
+        st = os.stat(path)
+        if reuse_backup and os.path.isfile(reuse_backup[0]) \
+                and (st.st_size, int(st.st_mtime)) == (reuse_backup[1], reuse_backup[2]):
+            backup, backup_new = reuse_backup[0], False     # この同期の中で作った控えが、そのまま使える
+        else:
+            job.update(phase='CSV の控えを作成中', done=0, total=0)
+            backup, backup_new = tm_core.backup_csv(store, path, st, force=True)
+        if tm_core.csv_changed(csv_meta):
+            raise ValueError(changed_msg)
+        try:
+            os.replace(tmp, path)
+        except OSError as e:
+            raise ValueError('CSV を置き換えられませんでした（%s）。保存場所の列は書いていません。'
+                             'ほかのアプリで CSV を開いていないか確かめてください。' % (e.strerror or e))
+    except BaseException:
+        for q in (tmp, tmp + '.part'):
+            try:
+                if os.path.exists(q):
+                    os.remove(q)
+            except OSError:
+                pass
+        raise
+    st = os.stat(path)
+    names = list(header) + new_cols
+    replaced = [x for x in cmp['changed'] if x[2].strip()]
+    res.update(new_columns=new_cols, fields=w['set'], records=len(set(x[0] for x in cmp['changed'])),
+               replaced=len(replaced), rewritten=True, backup=backup, backup_new=backup_new)
+    if replaced:
+        # すでに入っていた値を書き換えた行の記録（空欄に書いた分は、件数だけを操作の記録に残す）
+        try:
+            base = os.path.splitext(os.path.basename(path))[0]
+            rec = os.path.join(store.export_dir(meta['season']), '%s_places_%s.csv' % (base, tm_core.stamp()))
+            with open(rec, 'w', encoding='utf-8-sig', newline='') as f:
+                wr = csv.writer(f)
+                wr.writerow(['Record', 'Station', 'File', 'Column', 'Old', 'New'])
+                for n, i, old, new, fields in replaced:
+                    wr.writerow([n, fields[i_station], fields[i_file], names[i], old, new])
+            res['record_changes'] = rec
+        except OSError as e:
+            res['record_error'] = '%s' % e
+    try:
+        store.log_operation({
+            'at': tm_core.now_text(), 'op': 'csv_rewrite', 'what': 'places', 'version': tm_core.VERSION,
+            'season': meta['season'], 'csv': path, 'old_size': csv_meta['size'], 'old_mtime': csv_meta['mtime'],
+            'new_size': st.st_size, 'new_mtime': int(st.st_mtime), 'rows': 0, 'columns': res['columns'],
+            'new_columns': new_cols, 'fields': w['set'], 'records': res['records'], 'values': values,
+            'backup': backup, 'backup_day': datetime.now().strftime('%Y-%m-%d'),
+            'record_changes': res['record_changes']})
+    except OSError as e:
+        res['log_error'] = '%s' % e
+    try:
+        tm_core.run_scan(store, season, job, csv_only=True)      # CSV の大きさと見出しを、作業状態に反映する
+    except Exception as e:  # noqa: BLE001  書き込みは済んでいるので、結果は返す
+        res['refresh_error'] = '%s' % e
     return res
 
 
@@ -694,6 +1049,12 @@ def export_plan(store, season):
                          ('CSV の DeleteFlag を TRUE にする', c['flag']), ('CSV の行に印を付ける', c['mark'])):
             if n:
                 rows.append([label, '', '', '', c['path'], '', '%d 本' % n])
+        if c['lost']:
+            rows.append(['CSV の行をそのまま残す（どの保存場所にも動画がない）', '', '', '', c['path'], '',
+                         '%d 本' % c['lost']])
+        for pc in place_columns(store, meta):
+            rows.append(['CSV の %s 列に保存場所を書く' % pc['col'], '', '', pc['name'], c['path'], '',
+                         pc['note'] or '値: %s（動画がなければ %s）' % ('、'.join(pc['found']), tm_core.PLACE_ABSENT)])
     path = os.path.join(store.export_dir(season), '実行計画_%s_%s.csv' % (tm_core.safe_name(season), tm_core.stamp()))
     with open(path, 'w', encoding='utf-8-sig', newline='') as f:
         w = csv.writer(f)

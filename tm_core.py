@@ -141,6 +141,39 @@ DEFAULT_SETTINGS = {
     'ffmpeg': '',
 }
 
+# 同期のときに、動画がどの保存場所にあるか（HDD はボリューム名、NAS はドライブ文字）を CSV に書く。
+# 列の名前は保存場所ごとに決める（はじめは保存場所の名前と同じ。HDD と NAS）。列がなければ CSV の右端に足す。
+# その保存場所に動画がないと分かった行には PLACE_ABSENT を書く（まだ同期していない行は空欄のまま）。
+PLACE_ABSENT = 'NA'
+# 保存場所の列には使えない名前（CSV のほかの列。書き込むと、その列の内容を壊す）
+RESERVED_COLS = frozenset(x.casefold() for x in (
+    'Season', 'Season_sub_folder', 'Station', 'File', 'DateTime', 'DateTimeCorrected', 'DateTimeIsOk',
+    'DateTimeChange', 'DeleteFlag', 'Pass', 'Star', 'Remarks', 'Note', 'PassCount', 'Indep', 'LeftCens',
+    'RightCens', 'StartTime', 'EndTime', 'Species'))
+
+
+def clean_place_col(value):
+    """保存場所の列の名前を整える。使えない文字（区切り、引用符、改行）は除く。"""
+    return re.sub(r'[,"\t\r\n\x00]', '', str(value or '')).strip()[:40]
+
+
+def check_place_cols(sources):
+    """保存場所の列の名前が使えるかを確かめる。使えなければ ValueError。"""
+    seen = {}
+    for s in sources or []:
+        if not isinstance(s, dict) or s.get('type') != 'folder' or not isinstance(s.get('col'), str):
+            continue
+        col = clean_place_col(s['col'])
+        if not col:
+            continue
+        if col.casefold() in RESERVED_COLS:
+            raise ValueError('「%s」は CSV のほかの列の名前なので、保存場所を書く列には使えません。'
+                             '別の名前にしてください。' % col)
+        if col.casefold() in seen:
+            raise ValueError('保存場所を書く列の名前「%s」が、2 つの保存場所で重なっています。' % col)
+        seen[col.casefold()] = True
+
+
 # 初めて起動したときに登録しておく保存場所。NAS は 2 台のサーバーに分かれているので、場所を 2 つ持つ
 # （Season はどちらか一方にある。1 回の走査で両方を探す）。HDD と CSV の場所は、利用者が入力する。
 NAS_DEFAULT_PATHS = ['Y:\\PRM_N', 'Z:\\BOSO\\MOVIE\\PRM_N']
@@ -387,6 +420,13 @@ class Store(object):
             }
             if typ == 'folder':
                 src['paths'] = paths[:8]
+                # 同期のときに、この保存場所のどこに動画があるかを書く CSV の列名。空なら書かない。
+                # 項目がない設定（0.5.0 より前に保存したもの）では、保存場所の名前を使う
+                col = clean_place_col(s['col'] if isinstance(s.get('col'), str) else name)
+                if col.casefold() in RESERVED_COLS or any(
+                        col.casefold() == x.get('col', '').casefold() for x in out['sources'] if col):
+                    col = ''
+                src['col'] = col
             out['sources'].append(src)
         st = raw.get('settings') or {}
         o = out['settings']
@@ -453,6 +493,7 @@ class Store(object):
             return json.loads(json.dumps(self.cfg))
 
     def save(self, raw):
+        check_place_cols(raw.get('sources'))
         cfg = self.normalize(raw)
         with self.lock:
             tmp = self.cfg_path + '.tmp'
@@ -2246,7 +2287,8 @@ def csv_apply(store, season, opts, job):
       basis        'setting'（既定）: 行を足すのは、基準の保存場所（NAS）に動画があるもの
                    'any': どれかのフォルダ型の保存場所に動画があるもの（現存するすべての動画）
       decisions    行を足す対象の判断。['keep']（既定）、'delete'、'undecided'（未判断）を並べる
-      flag_delete  「削除する」と判断した動画の行の DeleteFlag を TRUE にする（足す行も TRUE にする）
+      flag_delete  「削除する」と判断した動画の行の DeleteFlag を TRUE にする（足す行も TRUE にする）。
+                   どの保存場所にも動画がない行（失われた動画）は、「削除する」と判断してあっても変えない
       mark         CSV にしかない動画を「残す」と判断した行に、印（csvのみ）を付ける
 
     行を足すだけのときは、CSV の末尾に書き足す（すでにある内容は書き換えない）。
@@ -2311,17 +2353,22 @@ def csv_apply(store, season, opts, job):
         sets = {}            # 照合キー -> [(列番号, 値)]: DeleteFlag を TRUE にする動画
         mark_keys = set()    # 印を付ける動画
         changed_items = {}   # 照合キー -> (Station, ファイル名): すでにある行を変える動画
-        n_no_delflag = 0
+        n_no_delflag = n_lost = 0
         for it in _iter_items(con):
             cj = it['csv']
             if cj:
-                if it['decision'] == 'delete' and flag_delete:
+                has_video = any(it['files'].values())
+                if not has_video and not it['flags'] & F_DELETED:
+                    n_lost += 1
+                if it['decision'] == 'delete' and flag_delete and has_video:
+                    # DeleteFlag を TRUE にするのは、いま動画があって、これから退避先へ移すものだけ。
+                    # どの保存場所にも動画がない行（失われた動画）は、記録としてそのまま残す
                     if i_delflag < 0:
                         n_no_delflag += 1
                     elif cj.get('df') != DF_TRUE:
                         sets[it['key']] = [(i_delflag, 'TRUE')]
                         changed_items[it['key']] = (it['station'], cj['file'])
-                elif it['decision'] == 'keep' and i_mark >= 0 and mark_text and not any(it['files'].values()):
+                elif it['decision'] == 'keep' and i_mark >= 0 and mark_text and not has_video:
                     # すでに印が付いていると分かる行（記録してある行がすべて）は、書き換えの対象にしない
                     known = [r[i_mark] if i_mark < len(r) else '' for r in cj.get('rows') or []]
                     if not (cj['n'] <= len(known) and all(tm_csv.add_mark(v, mark_text) is None for v in known)):
@@ -2375,7 +2422,8 @@ def csv_apply(store, season, opts, job):
     res = {
         # flag_items: DeleteFlag を TRUE に書き換える動画、flagged: 書き換えた行数、
         # added_true: DeleteFlag を TRUE にして足した行数、no_delflag: 列がなくて TRUE にできなかった動画
-        'flag_items': len(sets), 'flagged': 0, 'added_true': 0, 'no_delflag': n_no_delflag,
+        # lost: どの保存場所にも動画がない行の動画（削除済みを除く）。行は変えずに残す
+        'flag_items': len(sets), 'flagged': 0, 'added_true': 0, 'no_delflag': n_no_delflag, 'lost': n_lost,
         'mark_items': len(mark_keys), 'marked': 0, 'rewritten': False, 'record_changes': '',
         'added': 0, 'path': path, 'targets': len(targets), 'elsewhere': elsewhere,
         'changed': n_changed, 'unreadable': n_unreadable,
@@ -2414,6 +2462,7 @@ def csv_apply(store, season, opts, job):
             'CSV は書き足す前の状態です。ほかのアプリで CSV を開いていないか確かめてください。' if e.restored else
             'CSV の末尾に書きかけの行が残っている可能性があります。末尾を確かめてください（控え: %s）。' % backup)))
     res.update({'added': w['added'], 'old_size': w['old_size'], 'new_size': w['new_size'],
+                'new_mtime': w['new_mtime'],
                 'backup': backup, 'backup_new': backup_new, 'added_true': n_added_true})
     w['op'] = 'csv_add'
     return _csv_after_write(store, season, meta, rows, added, sets, w, res, job)
@@ -2496,6 +2545,7 @@ def _csv_rewrite(store, meta, settings, rows, sets, mark_keys, i_mark, changed_i
         raise
     st = os.stat(path)
     res.update({'added': w['added'], 'old_size': csv_meta['size'], 'new_size': st.st_size,
+                'new_mtime': int(st.st_mtime),
                 'backup': backup, 'backup_new': backup_new, 'rewritten': True,
                 'flagged': w['set'], 'marked': w['marked']})
     # 書き換えた行の記録（どの動画の、どの列を、何から何に変えたか）

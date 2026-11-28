@@ -6,6 +6,7 @@
 二重起動、別の版への切り替え、終了。Pillow が必要（試験用の動画を作るため）。
 """
 import http.client
+import csv
 import json
 import os
 import shutil
@@ -175,6 +176,18 @@ def main():
               and not os.path.exists(os.path.join(tree['hdd'], S, 'BSN0001', 'IMG_0014.AVI'))
               and not os.path.exists(os.path.join(tree['nas'], S, 'BSN0001', 'IMG_0014.AVI')),
               '同期を実行できる（%s）' % (job.get('error') or [res.get(k) for k in ('copied', 'moved', 'failed', 'skipped')]))
+        # 保存場所の列: 実際のドライブの名前（Windows の API で読んだもの）を、CSV の右端の列に書く
+        pr = res.get('places') or {}
+        with open(tree['csv'], encoding='utf-8-sig', newline='') as f:
+            rows = list(csv.reader(f))
+        head = rows[0]
+        row7 = [r for r in rows if len(r) > 3 and 'IMG_0007.AVI' in r]
+        ok = not pr.get('error') and sorted(pr.get('columns', []) + [x['col'] for x in pr.get('skipped', [])]) == ['HDD', 'NAS']
+        for col in pr.get('columns', []):
+            ok = ok and col in head and bool(row7) and all(r[head.index(col)] in pr['values'][col] and r[head.index(col)]
+                                                          for r in row7)
+        check(ok, '保存場所の列を書ける（書いた列 %s、値 %s、飛ばした列 %s）' % (
+            pr.get('columns'), pr.get('values'), [(x['col'], x['note']) for x in pr.get('skipped', [])] or pr.get('error')))
 
         # 同じ版をもう一度起動しても、二重には動かない
         again = subprocess.run([exe] + args, env=ENV, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,

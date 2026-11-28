@@ -416,6 +416,13 @@ def test_sync_needs_confirmation_and_can_be_cancelled(server, tmp_path_factory):
     c.post('/api/decide', {'season': S, 'ids': [i8], 'decision': 'delete'})        # NAS にだけあり、CSV にない
     st, cnt = c.post('/api/export', {'season': S, 'kind': 'sync_counts'})
     assert st == 200 and cnt['blocks'] == [] and cnt['backup'] == os.path.join(bk, 'DeleteBackup')
+    # 保存場所の列: 設定の列名（はじめは保存場所の名前）と、ドライブの名前が届く。CSV のほかの列の名前は保存できない
+    assert [(x['name'], x['col'], x['exists']) for x in cnt['places']['cols']] == [('HDD', 'HDD', False), ('NAS', 'NAS', False)]
+    assert cnt['places']['absent'] == 'NA' and all(x['labels'] or x['note'] for x in cnt['places']['cols'])
+    bad = json.loads(json.dumps(conf))
+    bad['sources'][0]['col'] = 'File'
+    st, r = c.post('/api/config', bad)
+    assert st == 400 and 'File' in r['error'] and c.get('/api/state')[1]['config']['sources'][0]['col'] == 'HDD'
     assert cnt['summary']['copy'] == {'NAS': [1, os.path.getsize(os.path.join(tree['hdd'], S, 'BSN0001', 'IMG_0007.AVI'))]}
     assert cnt['summary']['move']['NAS'][0] == 1 and not cnt['csv']['has_delflag']
     src8 = os.path.join(tree['nas'], S, 'BSN0001', 'IMG_0008.MP4')
@@ -436,6 +443,11 @@ def test_sync_needs_confirmation_and_can_be_cancelled(server, tmp_path_factory):
     assert not os.path.exists(src8) and open(os.path.join(bk, 'DeleteBackup', S, 'BSN0001', 'IMG_0008.MP4'), 'rb').read() == data8
     assert res['csv']['added'] == cnt['csv']['add_keep'] + cnt['csv']['add_delete'] and res['csv']['no_delflag'] == 1
     assert os.path.isfile(res['report'])
+    # 保存場所の列は、ドライブの名前を読めた保存場所の分だけ書く（読めなければ、理由を付けて飛ばす）
+    pr = res['places']
+    assert pr['error'] == '' and sorted(pr['columns'] + [x['col'] for x in pr['skipped']]) == ['HDD', 'NAS']
+    head = open(tree['csv'], encoding='utf-8-sig', newline='').readline().rstrip('\r\n').split(',')
+    assert head[len(head) - len(pr['columns']):] == pr['columns'] or not pr['columns']
     items, p = ids(c)
     assert items[('BSN0001', 'IMG_0007')][4] & 1 == 0            # 欠けが解消した
     assert items[('BSN0001', 'IMG_0008')][3] == 4                # 動画はなくなり、CSV の行だけが残る

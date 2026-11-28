@@ -88,6 +88,11 @@ def build(base, delflag=True):
     return {'hdd': hdd, 'nas_y': nas_y, 'nas_z': nas_z, 'bk': bk, 'csv': csv_path, 'times': times, 'base': base}
 
 
+def volumes(t):
+    """ドライブの名前: 退避先の HDD は T03H05、動画の HDD は T01H03、NAS は Y と Z（ネットワークドライブの文字）。"""
+    return 'T03H05=%s|T01H03=%s|Y=%s|Z=%s' % (t['bk'], t['hdd'], os.path.dirname(t['nas_y']), os.path.dirname(t['nas_z']))
+
+
 def make_store(tmp_path, t, **settings):
     store = tm_core.Store(str(tmp_path / 'data'))
     st = {'exts': ['avi', 'mp4'], 'backup_volume': 'T03H05'}
@@ -103,7 +108,7 @@ def make_store(tmp_path, t, **settings):
 @pytest.fixture
 def env(tmp_path, monkeypatch):
     t = build(str(tmp_path / 't'))
-    monkeypatch.setenv('TRAPMATCH_VOLUMES', 'T03H05=%s|OTHER=%s' % (t['bk'], t['hdd']))
+    monkeypatch.setenv('TRAPMATCH_VOLUMES', volumes(t))
     store = make_store(tmp_path, t)
     tm_core.run_scan(store, S, tm_core.Job('scan', S))
     return t, store
@@ -127,6 +132,8 @@ def standard_decisions(store):
 
 
 def sync(store, **opts):
+    """同期を実行する。保存場所の列（HDD、NAS）は、指定したときだけ書く（その試験は下にまとめてある）。"""
+    opts.setdefault('places', False)
     return tm_sync.run_sync(store, S, opts, tm_core.Job('sync', S))
 
 
@@ -302,8 +309,11 @@ def test_plan_and_counts(env):
     assert sm['copy'] == {'NAS': [2, 4000 + 5000], 'HDD': [2, 8000]}             # B と G の置き換え、C と L
     assert sm['move'] == {'HDD': [2, 8000], 'NAS': [4, 4000 * 3 + 3000]}         # E、H（HDD）と E、F、G の小さいほう、H（NAS）
     assert sm['skip'] == {} and c['skips'] == [] and (sm['keep'], sm['delete'], sm['undecided']) == (6, 3, 1)
+    assert sm['new_station'] == {'HDD': [1, 1]}          # L: HDD に Station（BSN0002）のフォルダがない。作ってコピーする
     assert c['csv']['add_keep'] == 1 and c['csv']['add_delete'] == 1 and c['csv']['add_undecided'] == 1
-    assert (c['csv']['flag'], c['csv']['flag_rows'], c['csv']['mark'], c['csv']['has_delflag']) == (3, 4, 1, True)
+    # DeleteFlag を TRUE にするのは、動画があるもの（E の 2 行と H）だけ。CSV にしかない J は、削除すると判断してあっても数えない
+    assert (c['csv']['flag'], c['csv']['flag_rows'], c['csv']['mark'], c['csv']['has_delflag']) == (2, 3, 1, True)
+    assert (c['csv']['lost'], c['csv']['lost_delete']) == (2, 1)                 # I と J。うち J は「削除する」
     assert all(x['ok'] for x in c['space']) and c['offline'] == []
     plan = tm_sync.build_plan(store, S)
     op = {(o['station'], o['stem'], o['act'], o['src_name']): o for o in plan['ops']}
@@ -366,7 +376,7 @@ def test_sync_makes_the_three_places_agree(env, monkeypatch):
     # CSV: 行は消さない。削除すると判断した動画の行は DeleteFlag が TRUE になり、現存する動画の行が足される
     lines = csv_lines(t)
     r = res['csv']
-    assert r['rewritten'] and (r['flag_items'], r['flagged'], r['flag_verified']) == (3, 4, 3)
+    assert r['rewritten'] and (r['flag_items'], r['flagged'], r['flag_verified'], r['lost']) == (2, 3, 2, 2)
     assert (r['added'], r['added_true'], r['verified'], r['mark_items'], r['marked']) == (2, 1, 2, 1, 1)
     assert open(r['backup'], 'rb').read() == csv_before and r['backup_new']
     hdr = REAL_HEADER.split(',')
@@ -377,11 +387,14 @@ def test_sync_makes_the_three_places_agree(env, monkeypatch):
         if a == b:
             continue
         diff = [i for i in range(len(fa)) if fa[i] != fb[i]]
-        if fa[i_file] in ('IMG_0005.AVI', 'IMG_0008.AVI', 'IMG_0010.AVI'):
+        if fa[i_file] in ('IMG_0005.AVI', 'IMG_0008.AVI'):
             assert diff == [i_del] and (fa[i_del], fb[i_del]) == ('FALSE', 'TRUE')
         else:
             assert fa[i_file] == 'IMG_0009.AVI' and diff == [i_rem] and (fa[i_rem], fb[i_rem]) == ('NA', 'csvのみ')
-    assert sum(1 for a, b in zip(lines0[:-1], lines) if a != b) == 5
+    assert sum(1 for a, b in zip(lines0[:-1], lines) if a != b) == 4
+    # J（どの保存場所にも動画がない。削除すると判断）の行は、1 文字も変わらない。DeleteFlag は FALSE のまま
+    j0 = [x for x in lines0 if ',IMG_0010.AVI,' in x]
+    assert len(j0) == 1 and j0[0] in lines and j0[0].split(',')[i_del] == 'FALSE'
     assert lines[-3:] == [
         '%s,%s,%s,IMG_0004.AVI,%s,,,,%s' % (S, S, ST, mtime_text(t, ST, 'IMG_0004.AVI'), REAL_DEFAULT_TAIL),
         '%s,%s,%s,IMG_0006.AVI,%s,,,,%s' % (S, S, ST, mtime_text(t, ST, 'IMG_0006.AVI'),
@@ -392,20 +405,22 @@ def test_sync_makes_the_three_places_agree(env, monkeypatch):
     ch = list(csv.DictReader(open(r['record_changes'], encoding='utf-8-sig', newline='')))
     assert sorted((x['File'], x['Column'], x['Old'], x['New']) for x in ch) == [
         ('IMG_0005.AVI', 'DeleteFlag', 'FALSE', 'TRUE'), ('IMG_0005.AVI', 'DeleteFlag', 'FALSE', 'TRUE'),
-        ('IMG_0008.AVI', 'DeleteFlag', 'FALSE', 'TRUE'), ('IMG_0009.AVI', 'Remarks', 'NA', 'csvのみ'),
-        ('IMG_0010.AVI', 'DeleteFlag', 'FALSE', 'TRUE')]
+        ('IMG_0008.AVI', 'DeleteFlag', 'FALSE', 'TRUE'), ('IMG_0009.AVI', 'Remarks', 'NA', 'csvのみ')]
 
     # 一覧: 残した動画は一致、削除した動画は「削除済み」（不一致には数えない）。判断と番号は保たれる
     p = tm_core.load_payload(store, S)
     items = by_name(p)
     for k in ((ST, 'IMG_0002'), (ST, 'IMG_0003'), (ST, 'IMG_0004'), (ST, 'IMG_0007'), ('BSN0002', 'IMG_0001')):
         assert items[k][4] == 0 and items[k][3] == 7 and items[k][5] == 'k' and items[k][0] == ids[k][0]
-    for stem in ('IMG_0005', 'IMG_0006', 'IMG_0008', 'IMG_0010'):
+    for stem in ('IMG_0005', 'IMG_0006', 'IMG_0008'):
         a = items[(ST, stem)]
         assert a[4] == tm_core.F_DELETED and a[3] == 4 and a[5] == 'd' and a[9] == tm_core.DF_TRUE
         assert not a[4] & tm_core.F_NEEDS
     assert items[(ST, 'IMG_0009')][4] == tm_core.F_CSVONLY and items[(ST, 'IMG_0011')][5] == ''
-    assert tm_core.season_counts(store.connect(S))['csv_only'] == 1
+    # 失われた動画（J）は「CSV のみ」のまま。判断は残るが、DeleteFlag は FALSE
+    j = items[(ST, 'IMG_0010')]
+    assert j[4] == tm_core.F_CSVONLY and j[5] == 'd' and j[9] == tm_core.DF_FALSE
+    assert tm_core.season_counts(store.connect(S))['csv_only'] == 2
 
     # 記録: 実行ごとの一覧と、操作の記録
     rep = list(csv.DictReader(open(res['report'], encoding='utf-8-sig', newline='')))
@@ -414,7 +429,7 @@ def test_sync_makes_the_three_places_agree(env, monkeypatch):
     assert '同じ内容' in same['Note'] and same['To'] == B(ST, 'IMG_0005.AVI')
     ops = store.operations()
     assert [o['op'] for o in ops].count('sync_copy') == 4 and [o['op'] for o in ops].count('sync_move') == 6
-    assert ops[0]['op'] == 'csv_rewrite' and ops[0]['flagged'] == 4
+    assert ops[0]['op'] == 'csv_rewrite' and ops[0]['flagged'] == 3
 
     # もう一度実行しても、することはない
     csv_now = open(t['csv'], 'rb').read()
@@ -537,7 +552,7 @@ def test_each_file_is_checked_again_before_it_is_touched(env, monkeypatch):
     fixture.put(os.path.join(t['hdd'], S, 'BSN0002', 'IMG_0001.AVI'), body('l'))     # コピー先に、同じ大きさのファイルがある
     with open(t['csv'], 'ab') as f:                         # F の行（DeleteFlag は TRUE）は、すでに CSV にあるものとする
         f.write(('%s,%s,%s,IMG_0006.AVI,2025-01-05T06:00:00Z,,,,%s\n' % (S, S, ST, REAL_DEFAULT_TAIL.replace('FALSE', 'TRUE', 1))).encode('cp932'))
-    assert csv_first(store)['csv']['flagged'] == 4
+    assert csv_first(store)['csv']['flagged'] == 3
     res = sync(store, csv=False)
     assert (res['copied'], res['moved'], res['already'], res['skipped'], res['failed']) == (1, 5, 1, 3, 0)
     notes = {(x['file'], x['act']): x['note'] for x in res['problems']}
@@ -655,7 +670,7 @@ def test_csv_without_deleteflag_column(tmp_path, monkeypatch):
     res = sync(store)
     r = res['csv']
     # DeleteFlag 列がない CSV: 行は足すが、TRUE にはできない（件数を知らせる）。動画の移動は行う
-    assert (r['added'], r['added_true'], r['flag_items'], r['no_delflag'], r['marked']) == (2, 0, 0, 4, 1)
+    assert (r['added'], r['added_true'], r['flag_items'], r['no_delflag'], r['marked']) == (2, 0, 0, 3, 1)
     assert res['moved'] == 6 and len(csv_lines(t)) == len(lines0) + 2
     # 動画がなくなった行は、DeleteFlag がないので「CSV のみ」のまま
     items = by_name(tm_core.load_payload(store, S))
@@ -737,3 +752,387 @@ def test_volumes(tmp_path, monkeypatch):
     assert tm_sync.find_volume('no-such-volume-name-xyz') is None
     assert tm_sync._alt_name(os.path.join('a', 'IMG_1.AVI'), 'NAS 2', 1) == os.path.join('a', 'IMG_1__NAS_2.AVI')
     assert tm_sync._alt_name('IMG_1.AVI', 'NAS', 3) == 'IMG_1__NAS_3.AVI'
+
+
+# ---------------------------------------------------------------- 保存場所の列（HDD、NAS）
+
+def full_sync(store, **opts):
+    """画面と同じ既定の内容で同期する（保存場所の列も書く）。"""
+    return tm_sync.run_sync(store, S, opts, tm_core.Job('sync', S))
+
+
+def csv_rows(t):
+    """{(Station, File): [行（列名 -> 値）]}（この Season の行）と、見出し。"""
+    with open(t['csv'], encoding='cp932', newline='') as f:
+        rd = csv.reader(f)
+        head = next(rd)
+        out = {}
+        for r in rd:
+            if r and r[0] == S:
+                out.setdefault((r[2], r[3]), []).append(dict(zip(head, r)))
+    return out, head
+
+
+def place(rows, name, st=ST):
+    return [(r['HDD'], r['NAS']) for r in rows[(st, name)]]
+
+
+def test_places_are_written_from_the_state_after_the_sync(env, monkeypatch):
+    t, store = env
+    other_device(monkeypatch, t)
+    standard_decisions(store)
+    c = tm_sync.sync_counts(store, S)
+    assert c['places'] == {'absent': 'NA', 'rows': 12, 'cols': [
+        {'name': 'HDD', 'col': 'HDD', 'note': '', 'labels': ['T01H03'], 'exists': False},
+        {'name': 'NAS', 'col': 'NAS', 'note': '', 'labels': ['Z'], 'exists': False}]}      # この Season は Z のほうにある
+    lines0 = csv_lines(t)
+    res = full_sync(store)
+    assert (res['copied'], res['moved'], res['failed'], res['skipped']) == (4, 6, 0, 0) and res['rescan_error'] == ''
+    pr = res['places']
+    assert pr['error'] == '' and pr['rewritten'] and pr['columns'] == pr['new_columns'] == ['HDD', 'NAS']
+    assert pr['skipped'] == [] and pr['replaced'] == 0 and pr['record_changes'] == ''
+    # 13 本（CSV に行がある動画）の 14 行に、2 列ずつ書いた
+    assert (pr['items'], pr['records'], pr['fields']) == (13, 14, 28)
+    assert pr['values'] == {'HDD': {'T01H03': 8, 'NA': 5}, 'NAS': {'Z': 8, 'NA': 5}}
+    # 控えは、この同期の最初に作ったものを使う（もう 1 つは作らない）
+    assert pr['backup'] == res['csv']['backup'] and not pr['backup_new'] and len(os.listdir(store.backup_dir())) == 1
+
+    rows, head = csv_rows(t)
+    assert head == REAL_HEADER.split(',') + ['HDD', 'NAS']                      # 列は右端に足す
+    both = [('T01H03', 'Z')]
+    # 残した動画: コピーが済んだあとの所在（B は HDD だけ、C と L は NAS だけにあった）
+    for st, name in ((ST, 'IMG_0001.AVI'), (ST, 'IMG_0002.AVI'), (ST, 'IMG_0003.AVI'), (ST, 'IMG_0004.AVI'),
+                     (ST, 'IMG_0007.AVI'), ('BSN0002', 'IMG_0001.AVI'), (ST, 'IMG_0012.AVI'), (ST, 'IMG_0013.AVI')):
+        assert place(rows, name, st) == both, name
+    # 退避先へ移した動画: どちらにもない。行は残り、DeleteFlag は TRUE
+    assert place(rows, 'IMG_0005.AVI') == [('NA', 'NA')] * 2 and place(rows, 'IMG_0006.AVI') == [('NA', 'NA')]
+    assert place(rows, 'IMG_0008.AVI') == [('NA', 'NA')] and rows[(ST, 'IMG_0008.AVI')][0]['DeleteFlag'] == 'TRUE'
+    # 失われた動画（CSV にだけ行がある）: 行はそのまま残り、DeleteFlag は FALSE。所在はどちらも NA
+    for name in ('IMG_0009.AVI', 'IMG_0010.AVI'):
+        assert place(rows, name) == [('NA', 'NA')] and rows[(ST, name)][0]['DeleteFlag'] == 'FALSE'
+    assert (ST, 'IMG_0011.AVI') not in rows                                     # 未判断で、行を足していない動画
+
+    # 元の文字は 1 文字も変えていない: どの行も、元の行（か、同期で書き換えた行）の右に 2 列が足されただけ
+    lines = csv_lines(t)
+    assert lines[0] == lines0[0] + ',HDD,NAS'
+    n250103 = [x for x in lines0 if x.startswith('N250103,')]
+    assert [x for x in lines if x.startswith('N250103,')] == [x + ',,' for x in n250103]     # ほかの Season は空欄
+    for old in lines0[1:-1]:
+        f = old.split(',')
+        if f[0] == S and f[3] in ('IMG_0005.AVI', 'IMG_0008.AVI'):
+            old = old.replace(',FALSE,TRUE,FALSE,NA,', ',TRUE,TRUE,FALSE,NA,', 1)
+        elif f[0] == S and f[3] == 'IMG_0009.AVI':
+            old = old.replace(',NA,0,', ',csvのみ,0,', 1)
+        assert [x for x in lines if x.startswith(old + ',')], old
+    assert lines[-1] == '' and all(len(x.split(',')) == 21 for x in lines[:-1])
+    assert not os.path.exists(t['csv'] + '.trapmatch-new')
+
+    # 作業状態: CSV の見出しと大きさを読み直してある。照合の結果は、列を書かないときと同じ
+    p = tm_core.load_payload(store, S)
+    assert not tm_core.csv_changed(tm_core.get_meta(store.connect(S))['csv'])
+    items = by_name(p)
+    assert items[(ST, 'IMG_0002')][4] == 0 and items[(ST, 'IMG_0005')][4] == tm_core.F_DELETED
+    assert items[(ST, 'IMG_0010')][4] == tm_core.F_CSVONLY
+    d = tm_core.item_detail(store, S, items[(ST, 'IMG_0002')][0])
+    assert d['header'][-2:] == ['HDD', 'NAS'] and d['sources'][2]['csv']['rows'][0][-2:] == ['T01H03', 'Z']
+    op = [o for o in store.operations() if o.get('what') == 'places']
+    assert len(op) == 1 and op[0]['new_columns'] == ['HDD', 'NAS'] and op[0]['fields'] == 28 and op[0]['backup'] == pr['backup']
+
+    # もう一度実行しても、CSV は変わらない（控えも増えない）
+    now = open(t['csv'], 'rb').read()
+    again = full_sync(store)
+    assert again['places']['columns'] == ['HDD', 'NAS'] and not again['places']['rewritten'] and again['places']['fields'] == 0
+    assert open(t['csv'], 'rb').read() == now and len(os.listdir(store.backup_dir())) == 1
+    c = tm_sync.sync_counts(store, S)
+    assert [x['exists'] for x in c['places']['cols']] == [True, True]
+
+
+def test_places_follow_what_the_rescan_finds(env):
+    t, store = env
+    standard_decisions(store)
+    full_sync(store)
+    Z = lambda st, n: os.path.join(t['nas_z'], S, st, n)        # noqa: E731
+    # そのあとで、NAS から 1 本なくなり、別の 1 本が Y のほうにも置かれ、新しい動画が両方に入った
+    os.remove(Z(ST, 'IMG_0003.AVI'))
+    fixture.put(os.path.join(t['nas_y'], S, ST, 'IMG_0001.AVI'), body('a'))
+    for root in (t['hdd'], t['nas_z']):
+        fixture.put(os.path.join(root, S, ST, 'IMG_0020.AVI'), body('t'))
+    tm_core.run_scan(store, S, tm_core.Job('scan', S))
+    decide(store, keep=['IMG_0020'], except_=['IMG_0001'])
+    tm_core.set_decision(store, S, [by_name(tm_core.load_payload(store, S))[(ST, 'IMG_0003')][0]], '')   # 未判断に戻す
+    before = len(os.listdir(store.backup_dir()))
+    res = full_sync(store, copy=False)
+    pr = res['places']
+    rows, head = csv_rows(t)
+    assert head[-2:] == ['HDD', 'NAS'] and head.count('HDD') == 1               # 列は増えない
+    assert place(rows, 'IMG_0003.AVI') == [('T01H03', 'NA')]                    # なくなった場所は NA に変わる
+    assert place(rows, 'IMG_0001.AVI') == [('T01H03', 'Y/Z')]                   # 2 か所にあれば、両方を書く
+    assert place(rows, 'IMG_0020.AVI') == [('T01H03', 'Z')]                     # 足した行にも入る
+    assert place(rows, 'IMG_0002.AVI') == [('T01H03', 'Z')]
+    assert pr['rewritten'] and pr['new_columns'] == [] and (pr['records'], pr['fields'], pr['replaced']) == (3, 4, 2)
+    ch = list(csv.DictReader(open(pr['record_changes'], encoding='utf-8-sig', newline='')))
+    assert sorted((x['File'], x['Column'], x['Old'], x['New']) for x in ch) == [
+        ('IMG_0001.AVI', 'NAS', 'Z', 'Y/Z'), ('IMG_0003.AVI', 'NAS', 'Z', 'NA')]
+    # 行を書き足しただけの同期では、その日の控えがあれば作らない。列を書き換える前には、必ず作る
+    assert pr['backup_new'] and len(os.listdir(store.backup_dir())) == before + 1
+    assert open(pr['backup'], 'rb').read().count(b'IMG_0020.AVI') == 1          # 控えは、列を書く直前の CSV
+
+
+def test_places_leave_a_column_alone_when_its_season_folder_is_missing(env):
+    t, store = env
+    standard_decisions(store)
+    full_sync(store)
+    rows0, _ = csv_rows(t)
+    # 別の HDD をつないだ（この Season のフォルダがない）。NAS では 1 本なくなった
+    shutil.move(os.path.join(t['hdd'], S), os.path.join(t['base'], 'elsewhere'))
+    os.remove(os.path.join(t['nas_z'], S, ST, 'IMG_0002.AVI'))
+    tm_core.run_scan(store, S, tm_core.Job('scan', S))
+    c = tm_sync.sync_counts(store, S)
+    hdd = c['places']['cols'][0]
+    assert hdd['col'] == 'HDD' and 'フォルダがない' in hdd['note'] and c['places']['cols'][1]['note'] == ''
+    res = full_sync(store)
+    pr = res['places']
+    assert pr['columns'] == ['NAS'] and [x['col'] for x in pr['skipped']] == ['HDD'] and pr['fields'] == 1
+    rows, _ = csv_rows(t)
+    assert place(rows, 'IMG_0002.AVI') == [('T01H03', 'NA')]                    # HDD の列は、前に書いた値のまま
+    assert all(r['HDD'] == rows0[k][i]['HDD'] for k, v in rows.items() for i, r in enumerate(v))
+
+
+def test_places_need_a_readable_volume_name(env, monkeypatch):
+    t, store = env
+    standard_decisions(store)
+    # HDD のボリューム名を読めない（名前の付いていないドライブなど）: HDD の列は作らず、NAS の列だけを書く
+    nas_only = 'T03H05=%s|Y=%s|Z=%s' % (t['bk'], os.path.dirname(t['nas_y']), os.path.dirname(t['nas_z']))
+    monkeypatch.setenv('TRAPMATCH_VOLUMES', nas_only)
+    c = tm_sync.sync_counts(store, S)
+    assert 'ドライブの名前を読めない' in c['places']['cols'][0]['note'] and c['places']['cols'][1]['labels'] == ['Z']
+    pr = full_sync(store)['places']
+    assert pr['columns'] == pr['new_columns'] == ['NAS'] and [x['col'] for x in pr['skipped']] == ['HDD']
+    rows, head = csv_rows(t)
+    assert head == REAL_HEADER.split(',') + ['NAS'] and rows[(ST, 'IMG_0002.AVI')][0]['NAS'] == 'Z'
+    # 名前を読めるようになったら、HDD の列も足す
+    monkeypatch.setenv('TRAPMATCH_VOLUMES', volumes(t))
+    pr = full_sync(store)['places']
+    assert pr['columns'] == ['HDD', 'NAS'] and pr['new_columns'] == ['HDD']
+    rows, head = csv_rows(t)
+    assert head == REAL_HEADER.split(',') + ['NAS', 'HDD'] and place(rows, 'IMG_0002.AVI') == [('T01H03', 'Z')]
+    # NAS の 2 つの場所のうち、Season のないほう（Y）の名前を読めないときも、NAS の列は書かない
+    # （そこに動画がないことを、名前を付けて確かめられないため）
+    now = open(t['csv'], 'rb').read()
+    os.remove(os.path.join(t['nas_z'], S, ST, 'IMG_0002.AVI'))
+    tm_core.run_scan(store, S, tm_core.Job('scan', S))
+    monkeypatch.setenv('TRAPMATCH_VOLUMES', 'T03H05=%s|T01H03=%s|Z=%s' % (t['bk'], t['hdd'], os.path.dirname(t['nas_z'])))
+    pr = full_sync(store, copy=False)['places']
+    assert pr['columns'] == ['HDD'] and [x['col'] for x in pr['skipped']] == ['NAS'] and open(t['csv'], 'rb').read() == now
+
+
+def test_place_column_names_come_from_the_settings(env, tmp_path):
+    t, store = env
+    cfg = store.config()
+    assert [s.get('col') for s in cfg['sources']] == ['HDD', 'NAS', None]       # はじめは、保存場所の名前と同じ
+    cfg['sources'][0]['col'] = ' HDD_Volume '
+    cfg['sources'][1]['col'] = ''                                               # 空にすると、書かない
+    store.save(cfg)
+    assert [s.get('col') for s in store.config()['sources']] == ['HDD_Volume', '', None]
+    standard_decisions(store)
+    c = tm_sync.sync_counts(store, S)
+    assert [x['col'] for x in c['places']['cols']] == ['HDD_Volume']
+    pr = full_sync(store)['places']
+    assert pr['columns'] == pr['new_columns'] == ['HDD_Volume']
+    rows, head = csv_rows(t)
+    assert head == REAL_HEADER.split(',') + ['HDD_Volume'] and rows[(ST, 'IMG_0002.AVI')][0]['HDD_Volume'] == 'T01H03'
+    # どちらも空にすれば、同期は列を書かない（走査のやり直しもしない）
+    cfg = store.config()
+    cfg['sources'][0]['col'] = ''
+    store.save(cfg)
+    res = full_sync(store)
+    assert res['places'] is None and res['remaining'] is None
+    # CSV のほかの列の名前と、重なった名前は使えない（保存しない）
+    for cols in (('Station', 'NAS'), ('deleteflag', ''), ('Where', 'where')):
+        cfg = store.config()
+        cfg['sources'][0]['col'], cfg['sources'][1]['col'] = cols
+        with pytest.raises(ValueError):
+            store.save(cfg)
+    assert [s.get('col') for s in store.config()['sources']] == ['', '', None]
+    # 項目のない設定（以前の版で保存したもの）では、保存場所の名前を使う。区切りや引用符は除く
+    n = tm_core.Store.normalize({'sources': [{'id': 'a', 'name': 'HDD', 'type': 'folder', 'path': 'x'},
+                                             {'id': 'b', 'name': 'NAS', 'type': 'folder', 'path': 'y', 'col': 'N,A"S\n2'},
+                                             {'id': 'c', 'name': 'File', 'type': 'folder', 'path': 'z'}]})
+    assert [s['col'] for s in n['sources']] == ['HDD', 'NAS2', '']
+
+
+def test_places_are_not_written_when_unticked_or_cancelled(env, monkeypatch):
+    t, store = env
+    standard_decisions(store)
+    head = lambda: csv_lines(t)[0]              # noqa: E731
+    assert full_sync(store, places=False, copy=False, move=False)['places'] is None and head() == REAL_HEADER
+    # CSV を更新しないときは、保存場所の列も書かない
+    assert full_sync(store, csv=False, copy=False, move=False)['places'] is None and head() == REAL_HEADER
+    # 途中で中止したときは書かない（コピーと移動が済んでいないので、所在が途中の状態）
+    job = tm_core.Job('sync', S)
+    real = tm_sync.copy_file
+
+    def stop(*a, **kw):
+        job.cancel = True
+        return real(*a, **kw)
+
+    monkeypatch.setattr(tm_sync, 'copy_file', stop)
+    res = tm_sync.run_sync(store, S, {}, job)
+    assert res['cancelled'] and '中止' in res['places']['error'] and head() == REAL_HEADER
+    monkeypatch.setattr(tm_sync, 'copy_file', real)
+    # CSV がほかのプログラムで開かれていて置き換えられないとき: 同期のほかの結果は返し、CSV はそのまま
+    real_replace = os.replace
+
+    def locked(src, dst):
+        if dst == t['csv']:
+            raise PermissionError(13, 'Permission denied')
+        return real_replace(src, dst)
+
+    monkeypatch.setattr(os, 'replace', locked)
+    now = open(t['csv'], 'rb').read()
+    res = full_sync(store)
+    assert '置き換えられません' in res['places']['error'] and open(t['csv'], 'rb').read() == now
+    assert not os.path.exists(t['csv'] + '.trapmatch-new')
+    monkeypatch.setattr(os, 'replace', real_replace)
+    pr = full_sync(store)['places']
+    assert pr['rewritten'] and head() == REAL_HEADER + ',HDD,NAS'
+
+
+def test_places_on_rows_written_by_another_program(env):
+    """列を足したあとで、ほかのプログラムが列の少ない行（以前の形）を書き足したとき、元の文字を変えずに値を入れる。"""
+    t, store = env
+    standard_decisions(store)
+    full_sync(store)
+    old_style = '%s,%s,%s,IMG_0002.AVI,2025-01-05T06:30:00Z,,,,%s' % (S, S, ST, REAL_DEFAULT_TAIL.replace('Add', '"Boar, x"'))
+    with open(t['csv'], 'a', encoding='cp932', newline='') as f:
+        f.write(old_style + '\n')
+    pr = full_sync(store)['places']
+    assert pr['rewritten'] and (pr['records'], pr['fields']) == (1, 2)
+    lines = csv_lines(t)
+    assert lines[-2] == old_style + ',T01H03,Z'
+
+
+def test_place_label(tmp_path, monkeypatch):
+    a = tmp_path / 'hdd'
+    (a / 'PRM_N').mkdir(parents=True)
+    monkeypatch.setenv('TRAPMATCH_VOLUMES', 'T01H03=%s|T01=%s|Y=%s' % (a, tmp_path, tmp_path / 'nas'))
+    assert tm_sync.place_label(str(a)) == 'T01H03' and tm_sync.place_label(str(a / 'PRM_N')) == 'T01H03'
+    assert tm_sync.place_label(str(tmp_path / 'hdd2')) == 'T01'                 # いちばん深い場所の名前を使う
+    assert tm_sync.place_label(str(tmp_path / 'nas' / 'PRM_N')) == 'Y'
+    monkeypatch.setenv('TRAPMATCH_VOLUMES', '')
+    assert tm_sync.place_label(str(a)) == ''
+    # 実際のドライブ: 落ちずに、文字列を返す（Windows では、ドライブのボリューム名かドライブ文字）
+    monkeypatch.delenv('TRAPMATCH_VOLUMES')
+    assert isinstance(tm_sync.place_label(str(tmp_path)), str)
+    assert isinstance(tm_sync.place_label(str(tmp_path / 'not' / 'there')), str)
+
+
+def test_add_columns_keeps_every_original_character(tmp_path):
+    src, dst = str(tmp_path / 'a.csv'), str(tmp_path / 'b.csv')
+    text = ('Season,Station,File,Remarks\r\n'
+            'N1,B1,x.AVI,"a, ""b""\r\nsecond line"\r\n'      # 引用符の中に区切りと改行がある
+            'N1,B1,y.AVI\r\n'                                  # 列が足りない
+            '\r\n'                                             # 空の行
+            'N2,B1,x.AVI,\r\n'
+            'N1,B2,z.AVI,keep')                                # 最後の行に改行がない
+    open(src, 'w', encoding='utf-8', newline='').write(text)
+    meta = {'encoding': 'utf-8', 'delimiter': ',', 'eol': '\r\n', 'i_season': 0, 'i_station': 1, 'i_file': 2}
+    key = lambda st, f: ((st.casefold(), os.path.splitext(f)[0].casefold()), '', '')     # noqa: E731
+    sets = {('b1', 'x'): [(4, 'T01H03'), (5, 'Y')], ('b1', 'y'): [(4, 'T01, "A"'), (5, 'NA')], ('b2', 'z'): [(5, 'Z')]}
+    w = tm_csv.write_updated(src, dst, meta, 'N1', key, set(), {}, [], sets=sets, add_cols=['HDD', 'NAS'])
+    out = open(dst, encoding='utf-8', newline='').read()
+    assert out == ('Season,Station,File,Remarks,HDD,NAS\r\n'
+                   'N1,B1,x.AVI,"a, ""b""\r\nsecond line",T01H03,Y\r\n'
+                   'N1,B1,y.AVI,,"T01, ""A""",NA\r\n'
+                   '\r\n'
+                   'N2,B1,x.AVI,,,\r\n'                        # ほかの Season の行は、空欄を足すだけ
+                   'N1,B2,z.AVI,keep,,Z')
+    assert (w['set'], w['records']) == (5, 5)
+    allow = lambda f: {4, 5} if f[0] == 'N1' else ()                                     # noqa: E731
+    cmp = tm_csv.compare_rewrite(src, dst, meta, allow, add_cols=['HDD', 'NAS'])
+    assert cmp['records'] == 5 and len(cmp['changed']) == 5 and cmp['added'] == []
+    assert [(c[0], c[1], c[2], c[3]) for c in cmp['changed']][:2] == [(1, 4, '', 'T01H03'), (1, 5, '', 'Y')]
+    # 見比べは、想定と違う書き換えを見つける
+    for bad in (out.replace('N2,B1,x.AVI,,,', 'N2,B1,x.AVI,,X,'),          # 対象でない行に値が入っている
+                out.replace('N1,B2,z.AVI,keep', 'N1,B2,z.AVI,kept'),       # 元の列が変わっている
+                out.replace('\r\n\r\n', '\r\n,,\r\n'),                     # 空の行が変わっている
+                out.replace('N2,B1,x.AVI,,,\r\n', ''),                     # 行が欠けた
+                out.replace('N1,B1,y.AVI,,', 'N1,B1,y.AVI,'),              # 列の数が合わない
+                out.replace('"a, ""b""', '"a,  ""b""'),                    # 元の文字が変わっている（引用符の中）
+                out.replace('Remarks,HDD,NAS', 'Remarks,NAS,HDD'),         # 見出しが違う
+                text):                                                     # 列が足されていない
+        open(dst, 'w', encoding='utf-8', newline='').write(bad)
+        with pytest.raises(ValueError):
+            tm_csv.compare_rewrite(src, dst, meta, allow, add_cols=['HDD', 'NAS'])
+    # 見出しより列の多いレコードがあるときは、足す位置がずれるので書かない
+    open(src, 'w', encoding='utf-8', newline='').write(text.replace('N2,B1,x.AVI,', 'N2,B1,x.AVI,a,b'))
+    os.remove(dst)
+    with pytest.raises(ValueError) as e:
+        tm_csv.write_updated(src, dst, meta, 'N1', key, set(), {}, [], sets=sets, add_cols=['HDD', 'NAS'])
+    assert '4 番目' in str(e.value) and not os.path.exists(dst) and not os.path.exists(dst + '.part')
+    # 引用符の対応が取れていない行があるときも、書かない（足した列が、引用符の中に入ってしまうため）
+    open(src, 'w', encoding='utf-8', newline='').write('Season,Station,File,Remarks\nN1,B1,x.AVI,5" long\nN1,B1,y.AVI,ok\n')
+    with pytest.raises(ValueError) as e:
+        tm_csv.write_updated(src, dst, dict(meta, eol='\n'), 'N1', key, set(), {}, [], sets=sets, add_cols=['HDD', 'NAS'])
+    assert '引用符' in str(e.value) and not os.path.exists(dst) and not os.path.exists(dst + '.part')
+    # 文字列をすべて引用符で囲む書き方の CSV では、足す列も同じ書き方にする（空欄と NA は囲まない）
+    open(src, 'w', encoding='utf-8', newline='').write('"Season","Station","File"\n"N1","B1","x.AVI"\n"N1","B1","y.AVI"\n')
+    meta_q = dict(meta, eol='\n', quote_all=True)
+    tm_csv.write_updated(src, dst, meta_q, 'N1', key, set(), {}, [], sets={('b1', 'x'): [(3, 'T01H03'), (4, 'NA')]},
+                         add_cols=['HDD', 'NAS'])
+    assert open(dst, encoding='utf-8', newline='').read() == (
+        '"Season","Station","File","HDD","NAS"\n"N1","B1","x.AVI","T01H03",NA\n"N1","B1","y.AVI",,\n')
+
+
+def test_places_keep_the_names_of_volumes_that_are_not_attached(env, monkeypatch):
+    """Season が複数の HDD に分かれているとき: つないだ HDD の分だけを書き、ほかの HDD の名前は消さない。"""
+    t, store = env
+    standard_decisions(store)
+    full_sync(store)                                             # 1 台目（T01H03）で同期
+    rows, _ = csv_rows(t)
+    assert place(rows, 'IMG_0002.AVI') == [('T01H03', 'Z')] and place(rows, 'IMG_0010.AVI') == [('NA', 'NA')]
+    # 2 台目（T02H04）につなぎ替える。この Season の一部（IMG_0002 と、1 台目にない IMG_0030）だけが入っている
+    first = os.path.join(t['base'], 'first_hdd')
+    shutil.move(t['hdd'], first)
+    for name, tag in (('IMG_0002.AVI', 'b'), ('IMG_0030.AVI', 'u')):
+        fixture.put(os.path.join(t['hdd'], S, ST, name), body(tag))
+    fixture.put(os.path.join(t['nas_z'], S, ST, 'IMG_0030.AVI'), body('u'))
+    with open(t['csv'], 'a', encoding='cp932', newline='') as f:
+        f.write('%s,%s,%s,IMG_0030.AVI,2025-01-05T06:30:00Z,,,,%s,,\n' % (S, S, ST, REAL_DEFAULT_TAIL))
+    monkeypatch.setenv('TRAPMATCH_VOLUMES', volumes(t).replace('T01H03=', 'T02H04='))
+    tm_core.run_scan(store, S, tm_core.Job('scan', S))
+    assert tm_sync.sync_counts(store, S)['places']['cols'][0]['labels'] == ['T02H04']
+    pr = full_sync(store, copy=False, move=False)['places']     # 2 台目へは、コピーしない
+    rows, _ = csv_rows(t)
+    assert place(rows, 'IMG_0002.AVI') == [('T01H03/T02H04', 'Z')]              # 両方にある
+    assert place(rows, 'IMG_0030.AVI') == [('T02H04', 'Z')]                     # 2 台目にだけある
+    assert place(rows, 'IMG_0001.AVI') == [('T01H03', 'Z')]                     # 1 台目にある: 名前は消さない
+    assert place(rows, 'IMG_0010.AVI') == [('NA', 'NA')] and place(rows, 'IMG_0005.AVI') == [('NA', 'NA')] * 2
+    # 書き換えたのは 2 行の 3 か所（IMG_0002 の HDD、IMG_0030 の HDD と NAS）。ほかの行は 1 文字も変えていない
+    assert (pr['records'], pr['fields'], pr['replaced']) == (2, 3, 1)
+    # 1 台目に戻す。そのあいだに 1 台目から IMG_0002 と IMG_0003 がなくなっていた
+    shutil.move(t['hdd'], os.path.join(t['base'], 'second_hdd'))
+    shutil.move(first, t['hdd'])
+    os.remove(os.path.join(t['hdd'], S, ST, 'IMG_0002.AVI'))
+    os.remove(os.path.join(t['hdd'], S, ST, 'IMG_0003.AVI'))
+    monkeypatch.setenv('TRAPMATCH_VOLUMES', volumes(t))
+    tm_core.run_scan(store, S, tm_core.Job('scan', S))
+    for a in by_name(tm_core.load_payload(store, S)).values():
+        if a[5]:
+            tm_core.set_decision(store, S, [a[0]], '')                          # 判断を外して、所在だけを書かせる
+    full_sync(store)
+    rows, _ = csv_rows(t)
+    assert place(rows, 'IMG_0002.AVI') == [('T02H04', 'Z')]                     # 確かめた 1 台目の名前だけを除く
+    assert place(rows, 'IMG_0003.AVI') == [('NA', 'Z')]
+    assert place(rows, 'IMG_0030.AVI') == [('T02H04', 'Z')] and place(rows, 'IMG_0001.AVI') == [('T01H03', 'Z')]
+
+
+def test_place_value():
+    f = tm_sync.place_value
+    assert f('', ['T01H03'], ['T01H03']) == 'T01H03' and f('', [], ['T01H03']) == 'NA'
+    assert f('NA', ['Z'], ['Y', 'Z']) == 'Z' and f('Z', ['Y', 'Z'], ['Y', 'Z']) == 'Y/Z'
+    assert f('Y/Z', [], ['Y', 'Z']) == 'NA' and f(' y / Z ', ['Z'], ['Y', 'Z']) == 'Z'
+    # つないでいない HDD の名前は残す。つないだ HDD については、あれば入れ、なければ除く
+    assert f('T02H04', [], ['T01H03']) == 'T02H04' and f('T02H04', ['T01H03'], ['T01H03']) == 'T01H03/T02H04'
+    assert f('T01H03/T02H04', [], ['T01H03']) == 'T02H04' and f('t01h03', ['T01H03'], ['T01H03']) == 'T01H03'
+    assert f('na', [], ['T01H03']) == 'NA' and f('T02H04/NA', [], ['T01H03']) == 'T02H04'

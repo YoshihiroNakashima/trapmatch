@@ -917,7 +917,7 @@
       h += '<div class="dsec"><h4>CSV にしかない動画</h4><p class="hint">' +
         (mk.col ? `「残す」と判断すると、同期でこの行の ${esc(mk.col)} 列に「<b>${esc(mk.text)}</b>」と書きます（行は残ります）。`
           : `印を書く列（${esc(mk.cols.join('、') || '指定なし')}）が CSV にないため、「残す」と判断しても「${esc(mk.text)}」の印は付きません。`) +
-        '「削除する」なら、同期で DeleteFlag を TRUE にします（行は消しません）。「例外」と「未判断」では行をそのまま残します。</p></div>';
+        'どの判断でも、同期では行を消さず、DeleteFlag も変えません（「削除する」と判断しても、動画がないので行はそのまま残ります）。</p></div>';
     }
     if (d.embedded && d.embedded.text) {
       h += '<div class="dsec"><h4>動画の日時</h4><dl class="kv"><dt>埋め込まれた撮影日時</dt><dd>' +
@@ -940,8 +940,10 @@
         h += '<p class="hint">ほかの列は、空欄のままにすると薄い字の既定値が入ります（既定値は「保存場所と設定」で変えられます）。</p>';
       }
       h += '<div class="addrow" id="addrow">';
+      // 保存場所の列（HDD、NAS など）は、同期の最後に実際の所在を書くので、ここでは入力させない
+      const placeNames = new Set(S.cfg.sources.filter((x) => x.type === 'folder' && x.col).map((x) => x.col.trim().toLowerCase()));
       data.csv.header.forEach((name, i) => {
-        if (fixed.has(i)) return;
+        if (fixed.has(i) || placeNames.has(name.trim().toLowerCase())) return;
         const isDt = name.trim().toLowerCase() === 'datetime';
         const val = d.csv_fields[name] || '';
         const ph = isDt ? ((d.fill && d.fill.text) || 'NA') : (defs[i] || '');
@@ -1361,13 +1363,15 @@
           `<td style="width:110px"><input type="text" data-k="name" value="${esc(s.name)}"></td>` +
           `<td>${s.type === 'csv' ? 'CSV' : 'フォルダ'}</td>` +
           `<td><div class="pathline">${pathBox}</div></td>` +
+          `<td style="width:84px">${s.type === 'folder' ? `<input type="text" data-k="col" value="${esc(s.col === undefined ? s.name : s.col)}" spellcheck="false" title="同期のときに、この保存場所のどこに動画があるかを書く CSV の列の名前。空にすると書きません">` : ''}</td>` +
           `<td class="act"><button data-act="up"${i ? '' : ' disabled'}>上へ</button><button data-act="down"${i < draft.sources.length - 1 ? '' : ' disabled'}>下へ</button><button data-act="del">外す</button></td></tr>`;
       });
       const box = openModal(
         '<h2>保存場所と設定</h2>' +
         '<p class="muted">「対象」にチェックを付けた保存場所が、照合と同期の対象になります（はじめはすべて対象です）。フォルダは「親フォルダ / Season / Station / 動画」の階層の、親フォルダを指定してください。NAS のようにサーバーが 2 台に分かれている保存場所は、場所を 1 行に 1 つずつ書くと、1 回の走査で両方を探します。上にあるものほど、再生とコピー元の優先順が高くなります。</p>' +
-        `<table class="grid"><tr><th>対象</th><th>名前</th><th>種類</th><th>場所</th><th></th></tr>${rows || '<tr><td colspan="5" class="muted">まだ登録されていません</td></tr>'}</table>` +
+        `<table class="grid"><tr><th>対象</th><th>名前</th><th>種類</th><th>場所</th><th>CSV の列</th><th></th></tr>${rows || '<tr><td colspan="6" class="muted">まだ登録されていません</td></tr>'}</table>` +
         '<div class="setrow"><button data-act="addfolder">フォルダを追加</button><button data-act="addcsv">CSV を追加</button></div>' +
+        '<p class="hint">「CSV の列」は、同期のときに、動画がその保存場所のどこにあるかを書く CSV の列の名前です。HDD のような外付けのドライブではボリューム名（エクスプローラーでドライブ名の前に出る名前）、NAS のようなネットワークドライブではドライブ文字（Y や Z）を書き、動画がなければ NA と書きます。Season が複数の HDD に分かれているときは、HDD をつなぎ替えて同期するたびに、その HDD にある動画の行に名前が加わります（T02H01/T02H04 のように並びます）。列がなければ、CSV の右端に作ります。空にすると書きません。</p>' +
         '<h3>照合</h3>' +
         `<label class="setrow"><input type="checkbox" id="setIgnore"${st.ignore_ext ? ' checked' : ''}>拡張子を無視して照合する（AVI と MP4 を同じ動画とみなす）</label>` +
         `<label class="setrow"><input type="checkbox" id="setPrefix"${st.season_prefix ? ' checked' : ''}>Season 名は、先頭の英字 1 文字と数字 6 桁だけで照合する（N250102_P01 と N250102_P02 を、どちらも N250102 として扱う）</label>` +
@@ -1435,7 +1439,10 @@
       if (act === 'addfolder' || act === 'addcsv') {
         const isCsv = act === 'addcsv';
         const n = draft.sources.filter((s) => s.type === (isCsv ? 'csv' : 'folder')).length;
-        draft.sources.push({ id: 's' + Math.random().toString(16).slice(2, 10), name: isCsv ? 'CSV' : (['HDD', 'NAS', 'NAS2', 'HDD2'][n] || 'フォルダ' + (n + 1)), type: isCsv ? 'csv' : 'folder', path: '', enabled: true, readonly: false });
+        const name = isCsv ? 'CSV' : (['HDD', 'NAS', 'NAS2', 'HDD2'][n] || 'フォルダ' + (n + 1));
+        const src = { id: 's' + Math.random().toString(16).slice(2, 10), name, type: isCsv ? 'csv' : 'folder', path: '', enabled: true, readonly: false };
+        if (!isCsv) src.col = name;      // 保存場所を書く CSV の列は、はじめは名前と同じ
+        draft.sources.push(src);
         render();
       } else if (act === 'del') { draft.sources.splice(i, 1); render(); }
       else if (act === 'up' && i > 0) { draft.sources.splice(i - 1, 0, draft.sources.splice(i, 1)[0]); render(); }
@@ -1576,7 +1583,8 @@
     const nCopy = sum(sm.copy), nMove = sum(sm.move);
     let h = '<p>判断どおりに、動画と CSV をそろえます。「残す」と判断した動画は、ない保存場所へコピーします。' +
       '「削除する」と判断した動画は、退避先へ Season からの階層を保ったまま移し、元のフォルダからは消します。' +
-      'CSV には、現存する動画の行を足し、「削除する」と判断した動画の行の DeleteFlag を TRUE にします（行は消しません）。拡張子の違いは、そのままにします。</p>';
+      'CSV には、現存する動画の行を足し、「削除する」と判断した動画の行の DeleteFlag を TRUE にします（行は消しません）。' +
+      'どの保存場所にも動画がない行（失われた動画）は、そのまま残し、DeleteFlag も変えません。拡張子の違いは、そのままにします。</p>';
     for (const b of c.blocks) h += `<div class="warnbox">${esc(b)}</div>`;
     if (cv) {
       const nAdd = cv.add_keep + cv.add_delete;
@@ -1584,12 +1592,25 @@
       if (cv.has_delflag) parts.push(`DeleteFlag を TRUE にする ${nf(cv.flag)} 本（${nf(cv.flag_rows)} 行）`);
       if (cv.mark_col) parts.push(`${esc(cv.mark_col)} 列に「${esc(cv.mark_text)}」と書く ${nf(cv.mark)} 本`);
       const nCsv = nAdd + (cv.has_delflag ? cv.flag : 0) + (cv.mark_col ? cv.mark : 0);
-      h += `<label class="setrow"><input type="checkbox" id="syCsv"${nCsv || cv.add_undecided ? ' checked' : ' disabled'}>CSV を更新する<b id="syCsvN">${parts.join('、')}</b></label>`;
+      const pl = placeCols(c);
+      h += `<label class="setrow"><input type="checkbox" id="syCsv"${nCsv || cv.add_undecided || pl.length ? ' checked' : ' disabled'}>CSV を更新する<b id="syCsvN">${parts.join('、')}</b></label>`;
       if (cv.add_undecided) h += `<label class="setrow sub"><input type="checkbox" id="syUndecided">まだ判断していない動画の行も足す<b>${nf(cv.add_undecided)} 本</b></label>`;
+      if (c.places && c.places.cols.length) {
+        h += `<label class="setrow sub"><input type="checkbox" id="syPlaces"${pl.length ? ' checked' : ' disabled'}>動画がある保存場所を書く<b id="syPlacesN">${pl.length ? placeText(pl) : '書ける列がありません'}</b></label>`;
+        h += `<p class="hint">動画の操作が済んだあとに走査をやり直し、この Season の行（${nf(c.places.rows)} 行）に、実際にある場所を書きます。その保存場所に動画がない行は ${esc(c.places.absent)} です` +
+          '（いまつないでいない HDD の名前がすでに入っている行では、その名前は残します）' +
+          (pl.some((x) => !x.exists) ? `。${pl.filter((x) => !x.exists).map((x) => esc(x.col)).join('、')} 列はまだないので、CSV の右端に作ります（ほかの Season の行は空欄になります）` : '') + '。</p>';
+        for (const x of c.places.cols) if (x.note) h += `<div class="warnbox">${esc(x.col)} 列（${esc(x.name)}）: ${esc(x.note)}</div>`;
+      }
+      if (cv.lost) h += `<p class="hint">どの保存場所にも動画がない行の動画が ${nf(cv.lost)} 本あります。行はそのまま残し、DeleteFlag は変えません` + (cv.lost_delete ? `（「削除する」と判断してある ${nf(cv.lost_delete)} 本も同じです）` : '') + '。</p>';
       if (!cv.has_delflag) h += '<p class="hint">この CSV には DeleteFlag 列がないので、TRUE にはできません。</p>';
       if (!cv.exists) h += '<div class="warnbox">CSV が見つかりません。</div>';
     }
     h += `<label class="setrow"><input type="checkbox" id="syCopy"${nCopy[0] ? ' checked' : ' disabled'}>「残す」動画をコピーする<b id="syCopyN">${nCopy[0] ? list(sm.copy, 'へ') : '0 本'}</b></label>`;
+    for (const [name, v] of Object.entries(sm.new_station || {})) {
+      h += `<div class="warnbox">${esc(name)} に Station のフォルダがない動画が ${nf(v[0])} 本（${nf(v[1])} Station）あります。フォルダを新しく作ってコピーします。` +
+        `Season が複数の HDD に分かれているときは、いまつないでいない HDD にある Station かもしれません。その場合は、上の「コピーする」のチェックを外してください。</div>`;
+    }
     h += `<label class="setrow"><input type="checkbox" id="syMove"${nMove[0] && !c.backup_error ? ' checked' : ' disabled'}>「削除する」動画などを退避先へ移す<b id="syMoveN">${nMove[0] ? list(sm.move, 'から') : '0 本'}</b></label>`;
     h += `<p class="hint">退避先: ${c.backup ? esc(c.backup) : `ボリューム名「${esc(c.backup_volume)}」の HDD の ${esc(c.backup_folder)} フォルダ`}` +
       '（「保存場所と設定」で変えられます）。正としなかったファイル（サイズ違い、場所内の重複）も、ここへ移します。</p>';
@@ -1609,6 +1630,13 @@
       `<button data-ex="plan"${c.blocks.length ? ' disabled' : ''}>計画を書き出す（確認用）</button></div>`;
     return h;
   }
+  // 同期で書く、保存場所の列（書けるものだけ）
+  function placeCols(c) {
+    return c.places ? c.places.cols.filter((x) => !x.note) : [];
+  }
+  function placeText(pl) {
+    return pl.map((x) => `${esc(x.col)} 列に「${esc(x.labels.join('」「'))}」`).join('、');
+  }
   function syncConfirmHtml(c, o) {
     const sm = c.summary, cv = c.csv;
     const tot = (x) => Object.values(x).reduce((a, v) => a + v[0], 0);
@@ -1616,6 +1644,12 @@
     if (o.csv && cv) {
       const nAdd = cv.add_keep + cv.add_delete + (o.undecided_rows ? cv.add_undecided : 0);
       lines.push(`CSV（${esc(cv.path)}）: ${nf(nAdd)} 行を足し、${nf(cv.has_delflag ? cv.flag_rows : 0)} 行の DeleteFlag を TRUE にします。書き込む前に控えを作ります。`);
+      const pl = placeCols(c);
+      if (o.places && pl.length) {
+        const fresh = pl.filter((x) => !x.exists).map((x) => esc(x.col));
+        lines.push(`CSV の ${placeText(pl)}と書きます（動画がない行は ${esc(c.places.absent)}）。` +
+          (fresh.length ? `${fresh.join('、')} 列を CSV の右端に作るので、CSV のすべての行に列が増えます。` : ''));
+      }
     }
     if (o.copy) lines.push(`動画 ${nf(tot(sm.copy))} 本をコピーします（すでにあるファイルには上書きしません）。`);
     if (o.move) lines.push(`動画 ${nf(tot(sm.move))} 本を、退避先（${esc(c.backup)}）へ移し、元のフォルダから消します。`);
@@ -1637,6 +1671,17 @@
           : `<div class="warnbox">CSV を読み直したところ、確かめられない行がありました（足した行 ${nf(cr.verified)} / ${nf(cr.added)}）。CSV を確かめてください。</div>`;
       }
     }
+    const pr = r.places;
+    if (pr && !pr.error) {
+      const vals = (col) => Object.entries(pr.values[col] || {}).map(([v, n]) => `${v === pr.absent ? 'なし' : esc(v)} ${nf(n)} 本`).join('、');
+      if (pr.rewritten) {
+        x += `<div>保存場所の列: ${pr.columns.map((col) => `${esc(col)}（${vals(col)}）`).join('、')}。${nf(pr.records)} 行に書きました` +
+          (pr.new_columns.length ? `（${pr.new_columns.map(esc).join('、')} 列を CSV の右端に作りました）` : '') +
+          (pr.replaced ? `。すでに入っていた値を書き換えたところが ${nf(pr.replaced)} か所あります` : '') + '</div>';
+      } else if (pr.columns.length) {
+        x += `<div>保存場所の列: ${pr.columns.map(esc).join('、')} は、すでにいまの所在のとおりなので、書き換えていません。</div>`;
+      }
+    }
     if (r.remaining) {
       x += r.remaining.ops || r.remaining.skips
         ? `<div>走査をやり直しました。まだ残っている操作: ${nf(r.remaining.ops)} 件、同期では扱わない動画: ${nf(r.remaining.skips)} 件</div>`
@@ -1654,9 +1699,16 @@
     if (cr && cr.no_delflag) h += `<div class="warnbox">CSV に DeleteFlag 列がないため、${nf(cr.no_delflag)} 本は TRUE にできませんでした。</div>`;
     if (cr && cr.refresh_error) h += `<div class="warnbox">CSV の読み直しに失敗しました（${esc(cr.refresh_error)}）。「走査」をやり直してください。</div>`;
     if (r.rescan_error) h += `<div class="warnbox">走査のやり直しに失敗しました（${esc(r.rescan_error)}）。「走査」をやり直してください。</div>`;
+    if (pr && pr.error) h += `<div class="warnbox">保存場所の列を書けませんでした: ${esc(pr.error)}</div>`;
+    if (pr && !pr.error) {
+      for (const k of pr.skipped) h += `<div class="warnbox">${esc(k.col)} 列（${esc(k.name)}）: ${esc(k.note)}</div>`;
+      if (pr.refresh_error) h += `<div class="warnbox">CSV の読み直しに失敗しました（${esc(pr.refresh_error)}）。「走査」をやり直してください。</div>`;
+    }
     if (r.report) h += resultHtml('同期の記録（動画ごとの操作と結果）', r.report);
     if (r.backup && r.moved) h += resultHtml('退避先', r.backup);
     if (cr && cr.backup) h += resultHtml('書き込む前の CSV の控え', cr.backup);
+    if (pr && pr.backup && !(cr && cr.backup === pr.backup)) h += resultHtml('保存場所の列を書く前の CSV の控え', pr.backup);
+    if (pr && pr.record_changes) h += resultHtml('保存場所の列で、すでに入っていた値を書き換えた行の記録', pr.record_changes);
     if (cr && cr.record) h += resultHtml('CSV に足した行の記録', cr.record);
     if (cr && cr.record_changes) h += resultHtml('CSV で書き換えた行の記録', cr.record_changes);
     return h;
@@ -1751,7 +1803,8 @@
     };
     const syncOpts = () => {
       const on = (id) => { const el = document.getElementById(id); return !!(el && el.checked && !el.disabled); };
-      return { csv: on('syCsv'), copy: on('syCopy'), move: on('syMove'), undecided_rows: on('syUndecided'), mark: true };
+      return { csv: on('syCsv'), copy: on('syCopy'), move: on('syMove'), undecided_rows: on('syUndecided'), mark: true,
+        places: on('syCsv') && on('syPlaces') };
     };
     box.onclick = async (e) => {
       const t = e.target;
