@@ -14,6 +14,7 @@
   --brick-tint: #f8e2dd;
   --plum: #6b5a86;
   --plum-tint: #ece8f3;
+  --newdt: #1a5fc4;        /* 新しく入る日時（DateTimeCorrected）の字の色 */
   --row: 28px;
   --font: "BIZ UDPGothic", "Yu Gothic UI", "Hiragino Sans", "Noto Sans JP", "Meiryo", sans-serif;
 }
@@ -195,6 +196,10 @@ main {
 .row .sp, .row .df { font-size: 12px; }
 .row .dtc { font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-variant-numeric: tabular-nums; }
 .row .dtc.na { color: var(--muted); }
+/* 新しく入る日時は、字の色を変える。斜めの字はこれから CSV に入る値、まっすぐの字は同期で入れた値 */
+.row .dtc.plan { color: var(--newdt); font-style: italic; }
+.row .dtc.newv { color: var(--newdt); }
+.row .dtc.wait { color: var(--muted); font-style: italic; }
 .row .sp.na, .row .df { color: var(--muted); }
 .row .sp.add { color: var(--moss); font-weight: 700; }
 .row .df.on { color: var(--bad, #a33a2a); font-weight: 700; }
@@ -342,3 +347,10 @@ table.grid td.act button { padding: 2px 7px; }
 .hint.sub { margin-left: 26px; }
 /* 詳細欄: メモを同じ Station の動画すべてに入れるボタン */
 .memoact { margin: 2px 0 6px; text-align: right; font-size: 12px; }
+
+/* Station の一覧: 日時の補正の印。選んだ Station は青、まだの Station は橙 */
+.dtcb { flex: none; font-size: 10.5px; padding: 0 5px; border-radius: 8px; background: var(--amber-tint); color: var(--amber); white-space: nowrap; }
+.dtcb.on { background: #e3ecfa; color: var(--newdt); }
+#dtcStation .dtcsel { flex-direction: column; align-items: flex-start; display: flex; gap: 3px; margin: 4px 0; }
+#dtcStation select { max-width: 100%; }
+#dtcStation .setrow.hint { margin: 6px 0 0; }

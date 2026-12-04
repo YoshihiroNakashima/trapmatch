@@ -543,6 +543,26 @@ def p_memo(h, q):
     h.send_json(r)
 
 
+def p_dtc(h, q):
+    """足す行の DateTimeCorrected の入れ方を、Station ごとに決める。
+
+    mode があれば、その動画の Station の入れ方を変える（'' なら選択を外す）。mode がなければ、まだ読んでいない
+    動画の日時を読み進める。all が真なら、すべての Station について、これから入る値を返す（動画は読まない）。
+    """
+    body = h.read_json()
+    season = (body.get('season') or '').strip()
+    _not_while_scanning(season)
+    if body.get('all') is True:
+        h.send_json(tm_core.dtc_plan_all(APP.store, season))
+        return
+    mode = body.get('mode')
+    try:
+        r = tm_core.set_station_dtc(APP.store, season, int(body.get('id', 0)), None if mode is None else str(mode))
+    except KeyError as e:
+        raise HttpError(404, e.args[0])
+    h.send_json(r)
+
+
 def p_open(h, q):
     body = h.read_json()
     try:
@@ -647,7 +667,7 @@ GET_ROUTES = {
 POST_ROUTES = {
     '/api/config': p_config, '/api/scan': p_scan, '/api/decide': p_decide, '/api/field': p_field,
     '/api/open': p_open, '/api/openpath': p_openpath, '/api/export': p_export, '/api/quit': p_quit,
-    '/api/cancel': p_cancel, '/api/memo': p_memo,
+    '/api/cancel': p_cancel, '/api/memo': p_memo, '/api/dtc': p_dtc,
 }
 
 

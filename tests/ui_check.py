@@ -727,12 +727,48 @@ def main():
             page.reload()
             page.wait_for_selector('.row', timeout=10000)
 
-            # 15d. CSV に足す行の DateTimeCorrected: はじめは「あとで入力する」（NA）
+            # 15d. 日時の補正を Station ごとに選ぶ。はじめは「あとで入力する」（NA）
+            from datetime import datetime as _dt, timedelta as _td
+            dt4 = test_sync.mtime_text(sy, ST1, 'IMG_0004.AVI')
+            want4 = (_dt.strptime(dt4, '%Y-%m-%dT%H:%M:%SZ') + _td(hours=1)).strftime('%Y-%m-%dT%H:%M:%SZ')
+            cell4 = "(() => { const v = TM.S.view.findIndex(i => TM.S.rows[i].stem === 'IMG_0004'); const e = document.querySelector('.row[data-v=\"' + v + '\"] .dtc'); return e ? [e.textContent, e.className] : null; })()"
+            page.set_viewport_size({'width': 1700, 'height': 860})
             open_row('IMG_0004')
             page.wait_for_selector('#addrow')
+            dsec = page.inner_text('#dtcStation')
+            check('日時の補正（BSN0001）' in dsec and 'CSV に足す 3 本' in dsec and page.is_checked('#dtcStation input[value="na"]')
+                  and 'まだ選んでいません' in dsec and '+1:00:00 が 1 本' in dsec,
+                  '右側に、Station ごとの日時の補正の欄が出る（%s）' % dsec.replace('\n', ' ')[:120])
             check('空欄の DateTimeCorrected には NA が入ります（あとで入力する設定）' in page.inner_text('#detail')
                   and page.get_attribute('#addrow input[data-col="DateTimeCorrected"]', 'placeholder') == 'NA',
                   '詳細欄に、足す行の DateTimeCorrected に入る値が出る')
+            c4 = page.evaluate(cell4)
+            check(c4 == ['NA', 'dtc plan'], 'これから CSV に入る値が、一覧に色を変えて出る（%s）' % c4)
+            check('日時 未' in page.inner_text('#stationList'), 'Station の一覧に、まだ入れ方を選んでいない印が出る')
+            page.check('#dtcStation input[value="prev"]')
+            page.wait_for_function("TM.S.rows.find(r => r.stem === 'IMG_0004').dtc === '%s'" % want4)
+            page.wait_for_function("document.querySelector('#dtcStation') && document.querySelector('#dtcStation').innerText.includes('選んだ入れ方')")
+            c4 = page.evaluate(cell4)
+            st, pl3 = c.get('/api/items?season=' + test_sync.S)
+            check(c4 == [want4, 'dtc plan'] and pl3['csv']['dtc_modes'] == {'bsn0001': 'prev'}
+                  and '日時 前' in page.inner_text('#stationList'),
+                  '入れ方を選ぶと、その Station の足す行に入る日時が一覧に出て、選択が保存される（%s）' % c4)
+            check('一つ前の動画（IMG_0001）の補正（+1:00:00）を適用します' in page.inner_text('#detail')
+                  and page.get_attribute('#addrow input[data-col="DateTimeCorrected"]', 'placeholder') == want4,
+                  '詳細欄の値も、選んだ入れ方に変わる（%s）' % want4)
+            color = page.evaluate("(() => { const v = TM.S.view.findIndex(i => TM.S.rows[i].stem === 'IMG_0004'); const a = getComputedStyle(document.querySelector('.row[data-v=\"' + v + '\"] .dtc')).color; const b = getComputedStyle(document.querySelector('.row .fn')).color; return [a, b]; })()")
+            check(color[0] != color[1], '新しく入る日時は、字の色がほかと違う（%s）' % color)
+            page.screenshot(path=os.path.join(out, '16f_station_datetime.png'))
+            # 選んでいない Station に使う既定の入れ方も、ここで変えられる
+            page.select_option('#dtcDefault', 'same')
+            page.wait_for_function("TM.S.data.csv.dtc_default === 'same'")
+            check(c.get('/api/state')[1]['config']['settings']['dtc_mode'] == 'same'
+                  and page.evaluate("TM.S.rows.find(r => r.stem === 'IMG_0004').dtc") == want4,
+                  '既定の入れ方を変えても、Station に選んだ入れ方はそのまま')
+            page.wait_for_selector('#dtcDefault')
+            page.select_option('#dtcDefault', 'na')
+            page.wait_for_function("TM.S.data.csv.dtc_default === 'na'")
+            page.set_viewport_size({'width': 1180, 'height': 760})
             files_before = test_sync.tree_hashes(sy['hdd'], sy['nas_y'], sy['nas_z'])
             csv_before = open(sy['csv'], 'rb').read()
             check(page.inner_text('#btnExport') == '書き出しと実行', '上のボタンは「書き出しと実行」')
@@ -751,24 +787,12 @@ def main():
             check('HDD から 2 本' in page.inner_text('#syMoveN') and 'NAS から 4 本' in page.inner_text('#syMoveN') and backup in box,
                   '退避先へ移す本数と、退避先の場所が出る')
             check('まだ判断していない動画の行も足す' in box and not page.is_checked('#syUndecided'), '未判断の動画の行は、選んだときだけ足す')
-            # 足す行の DateTimeCorrected の入れ方を選ぶ
-            check(page.is_checked('input[name="syDtc"][value="na"]') and 'NA を入れます' in page.inner_text('#syDtcHint')
-                  and page.locator('input[name="syDtc"]').count() == 3,
-                  '同期の欄で、足す行の DateTimeCorrected の入れ方を 3 通りから選べる（はじめは、あとで入力する）')
-            page.check('input[name="syDtc"][value="prev"]')
-            page.wait_for_function("document.querySelector('#syDtcHint').innerText.includes('補正あり')")
-            hint = page.inner_text('#syDtcHint')
-            check('判断済みの 2 本では、補正なし（DateTime と同じ）0 本、補正あり 2 本' in hint.replace('\n', '') and 'BSN0001 +1:00:00 が 2 本' in hint,
-                  '一つ前の動画の補正を選ぶと、補正の内訳が出る（%s）' % hint.replace('\n', ' '))
-            check(c.get('/api/state')[1]['config']['settings']['dtc_mode'] == 'prev', '選んだ入れ方は、設定に保存される')
-            from datetime import datetime as _dt, timedelta as _td
-            dt4 = test_sync.mtime_text(sy, ST1, 'IMG_0004.AVI')
-            want4 = (_dt.strptime(dt4, '%Y-%m-%dT%H:%M:%SZ') + _td(hours=1)).strftime('%Y-%m-%dT%H:%M:%SZ')
-            page.wait_for_function("document.querySelector('#detail').innerText.includes('一つ前の動画')")
-            check('一つ前の動画（IMG_0001）の補正（+1:00:00）を適用します' in page.inner_text('#detail')
-                  and page.get_attribute('#addrow input[data-col="DateTimeCorrected"]', 'placeholder') == want4,
-                  '詳細欄の値も、選んだ入れ方に変わる（%s）' % want4)
-            page.screenshot(path=os.path.join(out, '16f_sync_datetime_corrected.png'), full_page=True)
+            # 同期の欄には、Station ごとの入れ方での内訳が出る
+            hint = page.inner_text('#syDtcHint').replace('\n', ' ')
+            check('Station ごとに選んだ入れ方で入れます' in hint and '判断済みの 2 本: 一つ前の動画の補正 2 本（補正あり 2、補正なし 0）' in hint
+                  and 'BSN0001 +1:00:00 が 2 本' in hint and page.locator('input[name="syDtc"]').count() == 0,
+                  '同期の欄に、足す行の DateTimeCorrected の内訳が出る（%s）' % hint)
+            page.screenshot(path=os.path.join(out, '16g_sync_datetime_corrected.png'), full_page=True)
             check('HDD に Station のフォルダがない動画が 1 本（1 Station）あります' in box, 'Station のフォルダを新しく作るコピーは、前もって知らせる')
             page.click('#exSyncBox [data-ex="sync"]')
             page.wait_for_selector('#exSyncConfirm')
@@ -777,7 +801,7 @@ def main():
                   and '動画 6 本を、退避先' in ctext, '実行の前に、行う内容の確認が出る')
             check('HDD 列に「T01H03」、NAS 列に「Z」と書きます' in ctext and 'CSV のすべての行に列が増えます' in ctext,
                   '確認に、保存場所の列を作って書くことが出る')
-            check('足す行の DateTimeCorrected: 一つ前の動画の補正を適用する（補正あり 2 本、補正なし 0 本、決められず NA 0 本）' in ctext,
+            check('足す行の DateTimeCorrected（Station ごとの入れ方）: 一つ前の動画の補正 2 本（補正あり 2、補正なし 0）。' in ctext,
                   '確認に、DateTimeCorrected の入れ方が出る')
             check(test_sync.tree_hashes(sy['hdd'], sy['nas_y'], sy['nas_z']) == files_before
                   and open(sy['csv'], 'rb').read() == csv_before and not os.path.exists(backup), '確認の段階では、まだ何も変わらない')
@@ -826,6 +850,11 @@ def main():
             page.wait_for_timeout(400)
             rowtext = page.evaluate("[...document.querySelectorAll('.row')].map(r => r.innerText.replace(/\\s+/g, ' '))")
             check(len(rowtext) == 1 and '削除済み' in rowtext[0] and 'TRUE' in rowtext[0], '削除した動画は「削除済み」と出る（%s）' % rowtext)
+            page.fill('#fSearch', 'IMG_0004')
+            page.wait_for_function("TM.S.view.length === 1 && TM.S.rows[TM.S.view[0]].stem === 'IMG_0004'")
+            c4 = page.evaluate(cell4)
+            check(c4 == [want4, 'dtc newv'], '同期で入れた日時は、同期のあとも色を変えて出る（%s）' % c4)
+            page.screenshot(path=os.path.join(out, '18b_entered_datetime.png'))
             page.fill('#fSearch', '')
             page.check('#fMismatch')
             page.wait_for_timeout(400)

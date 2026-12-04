@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """CSV に足す行の DateTimeCorrected の入れ方（動画の日時のまま、一つ前の動画の補正を適用、あとで入力）と、
-メモを同じ Station の動画にまとめて入れる操作。
+メモを同じ Station の動画にまとめて入れる操作。入れ方は Station ごとに選び、選んでいない Station には
+設定の既定の入れ方を使う。
 
 CSV の行は、実データ（N240128）の形をまねてある。
 - BSN0734: カメラの時計が初期値に戻っていた Station。全部の行が +2473 日 12:17:00、DateTimeChange は TRUE
@@ -96,6 +97,7 @@ def env(tmp_path, monkeypatch):
 
 
 def set_mode(store, mode):
+    """選んでいない Station に使う、既定の入れ方を変える。"""
     cfg = store.config()
     cfg['settings']['dtc_mode'] = mode
     store.save(cfg)
@@ -123,7 +125,7 @@ def test_default_is_to_fill_in_later(env):
     assert store.config()['settings']['dtc_mode'] == 'na'
     keep_new(store)
     res = sync(store)['csv']
-    assert res['added'] == 8 and res['dtc'] == {'mode': 'na', 'same': 0, 'zero': 0, 'shift': 0, 'next': 0,
+    assert res['added'] == 8 and res['dtc'] == {'same': 0, 'zero': 0, 'shift': 0, 'next': 0,
                                                  'none': 0, 'nodt': 0, 'na': 8, 'typed': 0}
     rows = rows_of(t)
     for key in NEW:
@@ -137,7 +139,7 @@ def test_same_as_the_video(env):
     set_mode(store, 'same')
     keep_new(store)
     res = sync(store)['csv']
-    assert res['dtc']['mode'] == 'same' and (res['dtc']['same'], res['dtc']['na']) == (8, 0)
+    assert (res['dtc']['same'], res['dtc']['na']) == (8, 0)
     rows = rows_of(t)
     for st, name in NEW:
         r = rows[(st, name)]
@@ -151,7 +153,8 @@ def test_apply_the_correction_of_the_previous_video(env):
     items = keep_new(store)
     # 実行の前に、内訳が分かる（動画は読まない）
     pv = tm_sync.sync_counts(store, S)['csv']['dtc']
-    assert (pv['has'], pv['mode'], pv['n'], pv['zero'], pv['shift'], pv['none'], pv['next']) == (True, 'prev', 8, 3, 4, 1, 1)
+    assert (pv['has'], pv['default'], pv['n'], pv['zero'], pv['shift'], pv['none'], pv['next']) == (True, 'prev', 8, 3, 4, 1, 1)
+    assert (pv['same'], pv['prev'], pv['na'], pv['unset'], pv['unset_stations']) == (0, 8, 0, 8, 4)
     assert pv['by'] == [['BSN0734', '+2473 日 12:17:00', 3, 'IMG_0002'], ['BSN0870', '+2478 日 15:33:00', 1, 'IMG_0001']]
     assert pv['by_more'] == 0
     # 詳細欄: この動画に入る値と、基準にした動画
@@ -164,8 +167,7 @@ def test_apply_the_correction_of_the_previous_video(env):
 
     res = sync(store)['csv']
     assert res['added'] == 8 and res['verified'] == 8
-    assert res['dtc'] == {'mode': 'prev', 'same': 0, 'zero': 3, 'shift': 4, 'next': 1, 'none': 1, 'nodt': 0, 'na': 0,
-                          'typed': 0}
+    assert res['dtc'] == {'same': 0, 'zero': 3, 'shift': 4, 'next': 1, 'none': 1, 'nodt': 0, 'na': 0, 'typed': 0}
     rows = rows_of(t)
 
     def got(st, name):
@@ -194,7 +196,7 @@ def test_apply_the_correction_of_the_previous_video(env):
     assert got('BSN0734', 'IMG_0004') == want('BSN0734', 'IMG_0004', OFF734)
     # 操作の記録に、入れ方と行数が残る
     op = [o for o in store.operations() if o.get('op') == 'csv_add'][-1]
-    assert op['rows'] == 8 and op['dtc']['mode'] == 'prev' and op['dtc']['shift'] == 4
+    assert op['rows'] == 8 and op['dtc']['shift'] == 4 and op['dtc']['none'] == 1
     # 足した行は、次の走査から一覧の DateTimeCorrected の列に出る
     after = by_name(tm_core.load_payload(store, S))
     assert after[('BSN0734', 'IMG_0005')][10] == '2024-01-19T17:33:00Z' and after[('BSN0999', 'IMG_0001')][10] == 'NA'
@@ -260,6 +262,111 @@ def test_setting_and_helpers(env):
     res = sync(store)['csv']
     assert res['added'] == 8 and res['dtc'] is None
     assert 'DateTimeCorrected' not in open(t['csv'], encoding='cp932').readline()
+
+
+# ---------------------------------------------------------------- Station ごとに選ぶ、色を変えて出す
+
+def test_the_way_is_chosen_station_by_station(env):
+    t, store = env
+    items = keep_new(store)
+    ids = lambda st, *names: [items[(st, n)][0] for n in names]      # noqa: E731
+    # はじめは、どの Station も既定（あとで入力する）。一覧には、これから入る値として NA が出る（区分 1）
+    p = by_name(tm_core.load_payload(store, S))
+    assert p[('BSN0734', 'IMG_0003')][10:12] == ['NA', 1] and p[('BSN0999', 'IMG_0001')][10:12] == ['NA', 1]
+    assert p[('BSN0734', 'IMG_0001')][10:12] == ['2023-10-10T12:17:00Z', 0]         # CSV にある値は区分 0
+    info = tm_core.item_detail(store, S, ids('BSN0734', 'IMG_0001')[0])['dtc_station']
+    assert info == {'station': 'BSN0734', 'mode': 'na', 'chosen': False, 'default': 'na', 'n_new': 3,
+                    'refs': [['+2473 日 12:17:00', 3]], 'refs_more': 0, 'n_ref': 3}
+
+    # 時計が初期値に戻っていた Station は「一つ前の動画の補正」、合っていた Station は「動画の日時のまま」を選ぶ。
+    # その Station の動画ならどれを指しても選べる（行がある動画でもよい）
+    r = tm_core.set_station_dtc(store, S, ids('BSN0734', 'IMG_0001')[0], 'prev')
+    i3, i5, i6 = ids('BSN0734', 'IMG_0003', 'IMG_0005', 'IMG_0006')
+    assert (r['station'], r['pending'], r['unreadable']) == ('BSN0734', 0, 0)
+    assert r['values'] == {i3: ['2024-01-17T17:52:00Z', 1], i5: ['2024-01-19T17:33:00Z', 1], i6: ['2024-01-19T17:34:00Z', 1]}
+    assert (r['info']['mode'], r['info']['chosen'], r['info']['default']) == ('prev', True, 'na')
+    r = tm_core.set_station_dtc(store, S, ids('BSN0762', 'IMG_0002')[0], 'same')
+    assert sorted(v[0] for v in r['values'].values()) == ['2024-01-30T09:30:00Z', '2024-01-31T07:55:00Z']
+    payload = tm_core.load_payload(store, S)
+    assert payload['csv']['dtc_modes'] == {'bsn0734': 'prev', 'bsn0762': 'same'} and payload['csv']['dtc_default'] == 'na'
+    p = by_name(payload)
+    assert p[('BSN0734', 'IMG_0005')][10:12] == ['2024-01-19T17:33:00Z', 1]
+    assert p[('BSN0762', 'IMG_0002')][10:12] == ['2024-01-30T09:30:00Z', 1]
+    assert p[('BSN0870', 'IMG_0000')][10:12] == ['NA', 1]                         # 選んでいない Station は既定
+
+    # 実行の前の内訳は、Station ごとの入れ方で数える
+    pv = tm_sync.sync_counts(store, S)['csv']['dtc']
+    assert (pv['n'], pv['same'], pv['prev'], pv['na'], pv['unset'], pv['unset_stations'], pv['default']) == (8, 2, 3, 3, 3, 2, 'na')
+    assert (pv['zero'], pv['shift'], pv['none']) == (0, 3, 0) and pv['by'] == [['BSN0734', '+2473 日 12:17:00', 3, 'IMG_0002']]
+    assert tm_core.item_detail(store, S, i5)['fill_dtc']['mode'] == 'prev'
+    assert tm_core.item_detail(store, S, ids('BSN0870', 'IMG_0003')[0])['fill_dtc']['origin'] == 'na'
+
+    res = sync(store)['csv']
+    assert res['added'] == 8 and res['dtc'] == {'same': 2, 'zero': 0, 'shift': 3, 'next': 0, 'none': 0, 'nodt': 0,
+                                                 'na': 3, 'typed': 0}
+    rows = rows_of(t)
+    got = lambda st, n: tuple(rows[(st, n)][k] for k in ('DateTimeCorrected', 'DateTimeIsOk', 'DateTimeChange'))    # noqa: E731
+    assert got('BSN0734', 'IMG_0005') == ('2024-01-19T17:33:00Z', 'TRUE', 'TRUE')
+    assert got('BSN0762', 'IMG_0002') == ('2024-01-30T09:30:00Z', '', '')         # 動画の日時のまま
+    assert got('BSN0870', 'IMG_0000') == ('NA', '', '') and got('BSN0999', 'IMG_0001') == ('NA', '', '')
+
+    # 同期で入れた値は、一覧で区分 2（新しく入れた日時）になる。もとからあった値は区分 0 のまま
+    p = by_name(tm_core.load_payload(store, S))
+    assert p[('BSN0734', 'IMG_0005')][10:12] == ['2024-01-19T17:33:00Z', 2]
+    assert p[('BSN0762', 'IMG_0002')][10:12] == ['2024-01-30T09:30:00Z', 2]
+    assert p[('BSN0870', 'IMG_0000')][10:12] == ['NA', 2] and p[('BSN0734', 'IMG_0004')][11] == 0
+    # 選んだ入れ方と、入れた値の印は、走査をやり直しても残る
+    tm_core.run_scan(store, S, tm_core.Job('scan', S))
+    payload = tm_core.load_payload(store, S)
+    assert payload['csv']['dtc_modes'] == {'bsn0734': 'prev', 'bsn0762': 'same'}
+    assert by_name(payload)[('BSN0734', 'IMG_0005')][10:12] == ['2024-01-19T17:33:00Z', 2]
+    # CSV の値をあとで手で直した行は、TrapMatch が入れた値ではなくなるので、印を外す
+    text = open(t['csv'], encoding='cp932', newline='').read()
+    assert text.count(',2024-01-19T17:33:00Z,') == 1
+    open(t['csv'], 'w', encoding='cp932', newline='').write(text.replace(',2024-01-19T17:33:00Z,', ',2024-01-19T18:00:00Z,'))
+    tm_core.run_scan(store, S, tm_core.Job('scan', S))
+    p = by_name(tm_core.load_payload(store, S))
+    assert p[('BSN0734', 'IMG_0005')][10:12] == ['2024-01-19T18:00:00Z', 0] and p[('BSN0734', 'IMG_0006')][11] == 2
+    # 選択を外すと、既定の入れ方に戻る
+    r = tm_core.set_station_dtc(store, S, i5, '')
+    assert (r['info']['mode'], r['info']['chosen']) == ('na', False)
+    assert tm_core.load_payload(store, S)['csv']['dtc_modes'] == {'bsn0762': 'same'}
+    with pytest.raises(ValueError):
+        tm_core.set_station_dtc(store, S, i5, 'bogus')
+    with pytest.raises(KeyError):
+        tm_core.set_station_dtc(store, S, 999999, 'same')
+
+
+def test_values_wait_until_the_video_time_is_read(env, monkeypatch):
+    """「動画の日時のまま」と「一つ前の動画の補正」は、足す行の DateTime が要る。動画の日時を読むまでは未定と出す。"""
+    t, store = env
+    items = keep_new(store)
+    set_mode(store, 'same')                       # 既定を変えただけでは、動画は読まない
+    p = by_name(tm_core.load_payload(store, S))
+    assert p[('BSN0870', 'IMG_0003')][10:12] == ['', 3] and p[('BSN0999', 'IMG_0001')][10:12] == ['', 3]
+    allv = tm_core.dtc_plan_all(store, S)
+    assert allv['pending'] == 8 and allv['default'] == 'same' and all(v == ['', 3] for v in allv['values'].values())
+    i0, i3 = items[('BSN0870', 'IMG_0000')][0], items[('BSN0870', 'IMG_0003')][0]
+    # 時間をかけない指定では読まない。読み進めると、その Station の値が決まる
+    r = tm_core.set_station_dtc(store, S, i3, None, budget=0.0)
+    assert r['pending'] == 2 and r['values'] == {i0: ['', 3], i3: ['', 3]} and r['info']['chosen'] is False
+    r = tm_core.set_station_dtc(store, S, i3, None)
+    assert r['pending'] == 0 and r['values'] == {i0: ['2017-01-01T00:05:00Z', 1], i3: ['2023-10-16T06:20:00Z', 1]}
+    p = by_name(tm_core.load_payload(store, S))
+    assert p[('BSN0870', 'IMG_0003')][10:12] == ['2023-10-16T06:20:00Z', 1]       # 読んだ結果は覚えている
+    assert p[('BSN0999', 'IMG_0001')][10:12] == ['', 3]                           # ほかの Station は、まだ読んでいない
+    # DateTime を行ごとに入力してある動画は、読まなくても決まる
+    i9 = items[('BSN0999', 'IMG_0001')][0]
+    tm_core.set_field(store, S, i9, 'csv_fields', {'DateTime': '2024-02-01T12:30:00Z'})
+    assert by_name(tm_core.load_payload(store, S))[('BSN0999', 'IMG_0001')][10:12] == ['2024-02-01T12:30:00Z', 1]
+    # 動画を読めないとき（接続が切れているなど）は、未定のままにして本数を返す
+    import tm_media
+    monkeypatch.setattr(tm_media, 'embedded_datetime', lambda path: (_ for _ in ()).throw(OSError(5, 'x')))
+    r = tm_core.set_station_dtc(store, S, items[('BSN0734', 'IMG_0003')][0], 'prev')
+    assert (r['pending'], r['unreadable']) == (0, 3) and all(v == ['', 3] for v in r['values'].values())
+    # 「あとで入力する」は、動画を読まなくても NA と決まる
+    r = tm_core.set_station_dtc(store, S, items[('BSN0734', 'IMG_0003')][0], 'na')
+    assert (r['pending'], r['unreadable']) == (0, 0) and all(v == ['NA', 1] for v in r['values'].values())
 
 
 # ---------------------------------------------------------------- メモをまとめて入れる

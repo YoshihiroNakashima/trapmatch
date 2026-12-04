@@ -40,7 +40,7 @@
   const DEC_API = { '': '', k: 'keep', d: 'delete', e: 'except' };
   const DEC_CODE = { '': '', keep: 'k', delete: 'd', except: 'e' };
   const ROW_H = 28;
-  const UI_VERSION = '0.6.0';      // この画面のプログラムの版（tm_core.py の VERSION と同じにする）
+  const UI_VERSION = '0.7.0';      // この画面のプログラムの版（tm_core.py の VERSION と同じにする）
 
   const S = {
     cfg: null, ffmpeg: false, dataDir: '', season: '', data: null, busy: false,
@@ -284,7 +284,8 @@
     S.ctx = new Map(); S.nreal = 0;
     S.rows = d.items.map((a) => ({
       id: a[0], st: a[1], stem: a[2], stemL: a[2].toLowerCase(), mask: a[3], flags: a[4], dec: a[5], memo: a[6], cells: a[7],
-      sp: a[8] || 0, df: a[9] || 0, dtc: a[10] || '',
+      // nw: DateTimeCorrected の値の区分。0 = CSV にある値、1 = これから CSV に入る値、2 = 同期で入れた値、3 = 動画の日時を読む前で未定
+      sp: a[8] || 0, df: a[9] || 0, dtc: a[10] || '', nw: a[11] || 0,
     }));
     S.showDtc = !!(d.csv && d.csv.has_dtc);
     // CSV に Species 列と DeleteFlag 列があれば、一覧に区分の列を出す
@@ -305,6 +306,9 @@
       for (let b = 0; b < S.nsrc; b++) if (!c[b]) lack.push(d.sources[b].name);
       return lack.length && lack.length < S.nsrc ? lack : [];
     });
+    // Station ごとに、これから CSV に行を足す動画（動画があって CSV に行がない）の本数。日時の補正を選ぶ対象
+    S.stNew = new Int32Array(d.stations.length);
+    if (S.showDtc) for (const r of S.rows) if (!(r.mask & ~S.folderMask)) S.stNew[r.st]++;
     S.filt = { mismatch: true, undecided: false, pair: null, states: 0, mask: null, station: null, q: '', cols: {} };
     $('fSearch').value = '';
     closeColMenu();
@@ -380,7 +384,7 @@
       h += `<div class="src"><span title="${esc(where + dirs)}">${esc(s.name)}</span>${fb('src' + b, s.name)}</div>`;
     });
     h += `<div><span>状態</span>${fb('state', '状態')}</div><div><span>判断</span>${fb('dec', '判断')}</div>`;
-    if (S.showDtc) h += `<div><span title="CSV の DateTimeCorrected 列の値。1 本の動画に行が複数あって値が違うときは、/ で並べます">DateTimeCorrected</span>${fb('dtc', 'DateTimeCorrected')}</div>`;
+    if (S.showDtc) h += `<div><span title="CSV の DateTimeCorrected 列の値。1 本の動画に行が複数あって値が違うときは、/ で並べます。青い字は、新しく入る日時です（斜めの字は、これから同期で CSV に入る値。まっすぐの字は、同期で入れた値）">DateTimeCorrected</span>${fb('dtc', 'DateTimeCorrected')}</div>`;
     if (S.showSp) h += `<div><span title="CSV の Species 列。NA、Add、そのほかの種名（Others）のどれか">Species</span>${fb('sp', 'Species')}</div>`;
     if (S.showDf) h += `<div><span title="CSV の DeleteFlag 列">DeleteFlag</span>${fb('df', 'DeleteFlag')}</div>`;
     h += `<div><span>メモ</span>${fb('memo', 'メモ')}</div></div>`;
@@ -738,9 +742,23 @@
       const lack = S.stLack[i];
       h += `<button class="st${f.station === i ? ' on' : ''}" data-st="${i}"><span class="nm">${esc(d.stations[i])}</span>` +
         (lack.length ? `<span class="lack" title="この Station の動画が 1 本もない保存場所">${esc(lack.join('、'))} なし</span>` : '') +
-        `<b>${nf(S.stCount[i])}</b></button>`;
+        dtcBadge(i) + `<b>${nf(S.stCount[i])}</b></button>`;
     }
     $('stationList').innerHTML = h;
+  }
+
+  // Station の一覧に出す、日時の補正の印（これから CSV に行を足す動画がある Station だけ）
+  const DTC_SHORT = { same: '同', prev: '前', na: 'NA' };
+  function stationDtcMode(i) {
+    const c = S.data.csv;
+    const m = c.dtc_modes[S.data.stations[i].toLowerCase()];
+    return m ? [m, true] : [c.dtc_default, false];
+  }
+  function dtcBadge(i) {
+    if (!S.showDtc || !S.stNew[i]) return '';
+    const [m, chosen] = stationDtcMode(i);
+    return `<span class="dtcb${chosen ? ' on' : ''}" title="CSV に足す ${nf(S.stNew[i])} 本の DateTimeCorrected: ${DTC_LABEL[m]}` +
+      (chosen ? '' : '（この Station には、まだ選んでいません）') + `">日時 ${chosen ? DTC_SHORT[m] : '未'}</span>`;
   }
 
   // ------------------------------------------------------------ 一覧の描画
@@ -757,6 +775,17 @@
       (c[2] > 1 ? `<span class="mult">×${c[2]}</span>` : '') +
       `<span class="sz${r.flags & (F.SIZE | F.ZERO) ? ' warn' : ''}">${fmtSize(c[1])}</span></div>`;
   }
+  // 一覧の DateTimeCorrected。新しく入る日時は、字の色を変えて出す
+  const DTC_NEW_TITLE = {
+    1: 'これから同期で CSV に入る値です（まだ CSV にはありません）。入れ方は、右側の「日時の補正」で Station ごとに選べます',
+    2: 'TrapMatch が同期で CSV に入れた値です',
+    3: '動画の日時をまだ読んでいないので、入る値は未定です。右側の「日時の補正」で入れ方を選ぶと読みます',
+  };
+  function dtcCell(r) {
+    if (r.nw === 3) return `<div class="dtc wait" title="${DTC_NEW_TITLE[3]}">（未読）</div>`;
+    const cls = r.nw === 1 ? ' plan' : r.nw === 2 ? ' newv' : (r.dtc === 'NA' ? ' na' : '');
+    return `<div class="dtc${cls}" title="${esc(r.dtc)}${r.nw ? '\n' + DTC_NEW_TITLE[r.nw] : ''}">${esc(r.dtc)}</div>`;
+  }
   function rowHtml(v) {
     const r = S.rows[S.view[v]];
     const cx = S.ctx.get(r.id);
@@ -766,7 +795,7 @@
     for (let b = 0; b < S.nsrc; b++) h += cellHtml(r, b);
     h += (cx ? `<div title="前後の確認用に表示しています（判断は変えられません）。この動画の状態: ${stateTitle(r.flags)}">${ctxTags(cx)}</div>`
       : `<div title="${stateTitle(r.flags)}">${tagsHtml(r.flags, true)}</div>`) + `<div class="dec ${r.dec}">${DEC_SHORT[r.dec]}</div>`;
-    if (S.showDtc) h += `<div class="dtc${r.dtc === 'NA' ? ' na' : ''}" title="${esc(r.dtc)}">${esc(r.dtc)}</div>`;
+    if (S.showDtc) h += dtcCell(r);
     if (S.showSp) h += `<div>${speciesHtml(r.sp)}</div>`;
     if (S.showDf) h += `<div>${delflagHtml(r.df)}</div>`;
     h += `<div class="memo" title="${esc(r.memo)}">${esc(r.memo)}</div></div>`;
@@ -1071,9 +1100,71 @@
     }
     return h;
   }
-  // CSV に足す行の DateTimeCorrected に入る値の説明（入れ方は「書き出しと実行」の同期の欄で選ぶ）
+  // 日時の補正を、Station ごとに選ぶ欄（これから CSV に行を足す動画がある Station で出す）
+  function dtcStationHtml(x) {
+    const refs = x.n_ref
+      ? 'この Station の CSV の行に入っている補正: ' + x.refs.map((r) => `${esc(r[0])} が ${nf(r[1])} 本`).join('、') +
+        (x.refs_more ? `、ほか ${nf(x.refs_more)} 通り` : '') + '。'
+      : 'この Station には、補正の分かる CSV の行がありません（「一つ前の動画の補正」を選ぶと NA になります）。';
+    return `<div class="dsec" id="dtcStation"><h4>日時の補正（${esc(x.station)}）</h4>` +
+      `<p class="hint">この Station で CSV に足す ${nf(x.n_new)} 本の DateTimeCorrected の入れ方を選びます。入る値は、一覧に青い字で出ます。</p>` +
+      '<div class="dtcsel">' + ['same', 'prev', 'na'].map((m) =>
+        `<label><input type="radio" name="stDtc" value="${m}"${x.mode === m ? ' checked' : ''}>${DTC_LABEL[m]}</label>`).join('') + '</div>' +
+      `<p class="hint" id="stDtcNote">${x.chosen ? 'この Station に選んだ入れ方です。<button class="link" id="stDtcClear">選択を外す</button>'
+        : `この Station には、まだ選んでいません。既定の「${DTC_LABEL[x.default]}」を使います。`}</p>` +
+      `<p class="hint">${refs}</p>` +
+      '<label class="setrow hint">選んでいない Station の入れ方<select id="dtcDefault">' +
+      ['same', 'prev', 'na'].map((m) => `<option value="${m}"${x.default === m ? ' selected' : ''}>${DTC_LABEL[m]}</option>`).join('') +
+      '</select></label><p class="hint" id="stDtcProg" hidden></p></div>';
+  }
+  // 入れ方を変えたあとに届いた値（これから入る日時）を、一覧に反映する
+  function applyDtcValues(r) {
+    for (const [id, v] of Object.entries(r.values || {})) {
+      const row = S.byId.get(Number(id));
+      if (row) { row.dtc = v[0]; row.nw = v[1]; }
+    }
+    if (r.info && S.data && S.data.csv) {
+      const key = r.info.station.toLowerCase();
+      if (r.info.chosen) S.data.csv.dtc_modes[key] = r.info.mode; else delete S.data.csv.dtc_modes[key];
+    }
+    if (r.default && S.data && S.data.csv) S.data.csv.dtc_default = r.default;
+    renderRows();
+    renderStations();
+  }
+  let dtcBusy = false;
+  // いま見ている動画の Station の入れ方を決める（mode が '' なら選択を外す）。動画の日時をまだ読んでいない分は、続けて読む
+  async function setStationDtc(mode) {
+    const d = S.detail;
+    if (!d || dtcBusy || blockedByScan()) { refreshDetailOnly(); return; }
+    const season = S.season;
+    dtcBusy = true;
+    try {
+      await flushSaves();
+      let r = await api('/api/dtc', { season, id: d.id, mode });
+      applyDtcValues(r);
+      for (let n = 0; r.pending > 0 && n < 2000 && S.season === season && S.data; n++) {
+        const el = document.getElementById('stDtcProg');
+        if (el) { el.hidden = false; el.textContent = `${r.station} の動画の日時を読み取り中（残り ${nf(r.pending)} 本）`; }
+        r = await api('/api/dtc', { season, id: d.id });
+        applyDtcValues(r);
+      }
+      if (r.unreadable) toast(`${nf(r.unreadable)} 本は、動画を読めませんでした（保存場所の接続を確かめてください）`, true);
+    } catch (e) {
+      toast('日時の補正を保存できませんでした: ' + e.message, true);
+    } finally {
+      dtcBusy = false;
+      refreshDetailOnly();
+    }
+  }
+  // 選んでいない Station に使う、既定の入れ方を変える
+  async function setDtcDefault(value) {
+    if (dtcBusy || !(await setDtcMode(value))) { refreshDetailOnly(); return; }
+    try { applyDtcValues(await api('/api/dtc', { season: S.season, all: true })); } catch (e) { toast(e.message, true); }
+    refreshDetailOnly();
+  }
+  // CSV に足す行の DateTimeCorrected に入る値の説明（入れ方は、上の「日時の補正」で Station ごとに選ぶ）
   function dtcFillHint(f) {
-    const where = '入れ方は「書き出しと実行」の同期の欄で変えられます。';
+    const where = '入れ方は、上の「日時の補正」で Station ごとに選べます。';
     if (f.origin === 'same') return `<p class="hint">空欄の DateTimeCorrected には、DateTime と同じ <b>${esc(f.text)}</b> が入ります（動画の日時のまま）。${where}</p>`;
     if (f.origin === 'prev' || f.origin === 'next') {
       return `<p class="hint">空欄の DateTimeCorrected には <b>${esc(f.text)}</b> が入ります。一つ${f.origin === 'prev' ? '前' : '後'}の動画（${esc(f.ref.stem)}）の補正（${esc(f.ref.offset)}）を適用します` +
@@ -1125,7 +1216,7 @@
         note.innerHTML = `${ctxTags(cx)}表示中の動画の${cx === 3 ? '前後' : cx === 1 ? '一つ前' : '一つ後'}にある動画です。確認用に表示しているので、判断とメモは変えられません（絞り込みを外すと変えられます）。`;
       }
     }
-    for (const el of document.querySelectorAll('#detail .decide button, #detail #memo, #detail #memoStation, #detail input[name="pick"], #addrow input')) {
+    for (const el of document.querySelectorAll('#detail .decide button, #detail #memo, #detail #memoStation, #detail input[name="pick"], #addrow input, #dtcStation input, #dtcStation select, #dtcStation button')) {
       el.disabled = !!cx;
     }
   }
@@ -1199,6 +1290,7 @@
       }
       h += '</dl></div>';
     }
+    if (d.dtc_station && d.dtc_station.n_new) h += dtcStationHtml(d.dtc_station);
     if (hasCsvSource && !csvInfo && d.ref && data.csv) {
       const fixed = new Set(data.csv.fixed_cols);
       h += '<div class="dsec"><h4>CSV に足す行</h4>' +
@@ -1239,6 +1331,7 @@
     if (!b || !S.detail) return;
     if (b.dataset.dec !== undefined) { decide(b.dataset.dec); return; }
     if (b.id === 'memoStation') { memoToStation(); return; }
+    if (b.id === 'stDtcClear') { setStationDtc(''); return; }
     if (b.dataset.dtsrc) {
       if (await setDtSource(b.dataset.dtsrc)) toast('埋め込みがないときは、ファイルの更新日時を使う設定にしました');
       return;
@@ -1290,6 +1383,8 @@
   $('detail').addEventListener('focusout', flushSaves);
   $('detail').addEventListener('change', (e) => {
     if (!S.detail) return;
+    if (e.target.name === 'stDtc') { setStationDtc(e.target.value); return; }
+    if (e.target.id === 'dtcDefault') { setDtcDefault(e.target.value); return; }
     if (e.target.name === 'pick' && !S.ctx.has(S.detail.id)) {
       S.detail.pick = e.target.value;
       saveField('pick', e.target.value, S.detail.id);
@@ -1911,29 +2006,30 @@
   }
   // 足す行の DateTimeCorrected の入れ方（3 通り）と、その説明
   const DTC_LABEL = { same: '動画の日時のまま入れる', prev: '一つ前の動画の補正を適用する', na: 'あとで入力する（NA を入れる）' };
-  function dtcHintHtml(dt) {
-    if (dt.mode === 'same') return 'DateTime と同じ値を入れます（カメラの時計が合っているとき）。';
-    if (dt.mode === 'na') return 'NA を入れます。日時の補正は、あとで CSV の側で入力してください。';
-    let h = '同じ Station で一つ前にある動画の「DateTimeCorrected と DateTime の差」を、足す行の DateTime に足して入れます' +
-      '（前に動画がなければ、一つ後の動画）。DateTimeIsOk と DateTimeChange も、その動画と同じ値にします。';
+  // 同期の窓: 足す行の DateTimeCorrected が、Station ごとの入れ方でどうなるか
+  function dtcSummaryText(dt) {
+    const p = [];
+    if (dt.same) p.push(`動画の日時のまま ${nf(dt.same)} 本`);
+    if (dt.prev) {
+      p.push(`一つ前の動画の補正 ${nf(dt.prev)} 本（補正あり ${nf(dt.shift)}、補正なし ${nf(dt.zero)}` +
+        (dt.none ? `、補正の分かる動画がなく NA ${nf(dt.none)}` : '') + '）');
+    }
+    if (dt.na) p.push(`あとで入力（NA）${nf(dt.na)} 本`);
+    return p.join('、');
+  }
+  function dtcHtml(dt) {
+    let h = '足す行の DateTimeCorrected は、Station ごとに選んだ入れ方で入れます（一覧で動画を選び、右側の「日時の補正」で選びます）。';
     if (dt.n) {
-      h += `<br>判断済みの ${nf(dt.n)} 本では、補正なし（DateTime と同じ）<b>${nf(dt.zero)}</b> 本、補正あり <b>${nf(dt.shift)}</b> 本` +
-        (dt.none ? `、同じ Station に補正の分かる動画がなく NA になるもの <b>${nf(dt.none)}</b> 本` : '') +
-        (dt.next ? `（一つ後の動画をもとにするもの ${nf(dt.next)} 本を含みます）` : '') + '。';
+      h += `<br>判断済みの ${nf(dt.n)} 本: <b>${dtcSummaryText(dt)}</b>。`;
+      if (dt.unset) h += `<br>入れ方を選んでいない ${nf(dt.unset_stations)} Station の ${nf(dt.unset)} 本には、既定の「${DTC_LABEL[dt.default]}」を使っています。`;
       if (dt.by.length) {
         h += '<br>補正ありの内訳: ' + dt.by.map((x) => `${esc(x[0])} ${esc(x[1])} が ${nf(x[2])} 本`).join('、') +
           (dt.by_more ? `、ほか ${nf(dt.by_more)} 件` : '') + '。';
       }
     }
-    return h;
+    return `<p class="hint sub" id="syDtcHint">${h}</p>`;
   }
-  function dtcHtml(dt) {
-    return '<div class="setrow sub dtcsel" id="syDtcBox"><span>足す行の DateTimeCorrected</span>' +
-      ['same', 'prev', 'na'].map((m) =>
-        `<label><input type="radio" name="syDtc" value="${m}"${dt.mode === m ? ' checked' : ''}>${DTC_LABEL[m]}</label>`).join('') +
-      `</div><p class="hint sub" id="syDtcHint">${dtcHintHtml(dt)}</p>`;
-  }
-  // 入れ方を切り替えて保存する
+  // 選んでいない Station に使う既定の入れ方を、設定に保存する
   async function setDtcMode(value) {
     const cfg = JSON.parse(JSON.stringify(S.cfg));
     cfg.settings.dtc_mode = value;
@@ -1941,7 +2037,6 @@
       const r = await api('/api/config', cfg);
       S.cfg = r.config;
     } catch (e) { toast('設定を保存できませんでした: ' + e.message, true); return false; }
-    refreshDetailOnly();
     return true;
   }
   function dtcResultHtml(x, n) {
@@ -1972,9 +2067,8 @@
     if (o.csv && cv) {
       const nAdd = cv.add_keep + cv.add_delete + (o.undecided_rows ? cv.add_undecided : 0);
       lines.push(`CSV（${esc(cv.path)}）: ${nf(nAdd)} 行を足し、${nf(cv.has_delflag ? cv.flag_rows : 0)} 行の DeleteFlag を TRUE にします。書き込む前に控えを作ります。`);
-      if (nAdd && cv.dtc && cv.dtc.has) {
-        lines.push(`足す行の DateTimeCorrected: ${DTC_LABEL[cv.dtc.mode]}` +
-          (cv.dtc.mode === 'prev' && cv.dtc.n ? `（補正あり ${nf(cv.dtc.shift)} 本、補正なし ${nf(cv.dtc.zero)} 本、決められず NA ${nf(cv.dtc.none)} 本）` : '') + '。');
+      if (nAdd && cv.dtc && cv.dtc.has && cv.dtc.n) {
+        lines.push(`足す行の DateTimeCorrected（Station ごとの入れ方）: ${dtcSummaryText(cv.dtc)}。`);
       }
       const pl = placeCols(c);
       if (o.places && pl.length) {
@@ -2112,7 +2206,7 @@
         markRowHtml(counts) +
         (counts.has_dt ? dtSourceHtml(counts)
           : '<p class="hint">この CSV には DateTime 列がないため、撮影日時は入りません。</p>') +
-        (counts.has_dtc ? `<p class="hint">追加する行の DateTimeCorrected は、上の同期の欄で選んだ入れ方（<b id="exDtcMode">${DTC_LABEL[counts.dtc_mode]}</b>）になります。</p>` : '') +
+        (counts.has_dtc ? '<p class="hint">追加する行の DateTimeCorrected は、Station ごとに選んだ入れ方（一覧の右側の「日時の補正」）になります。</p>' : '') +
         addDefaultsHtml(counts) +
         '<div class="setrow"><button data-ex="csv">更新後の CSV を書き出す</button>' +
         (counts.has_dt ? '<button data-ex="dtcheck">埋め込みの日時を既存の DateTime と突き合わせる</button>' : '') + '</div><div id="exCsv"></div>';
@@ -2130,17 +2224,6 @@
     const box = openModal(h);
     box.onchange = async (e) => {
       if (e.target.id === 'exDtSrc') setDtSource(e.target.value);
-      if (e.target.name === 'syDtc' && syc && syc.csv && syc.csv.dtc) {
-        // 入れ方を切り替えたら保存して、説明を出し直す
-        const mode = e.target.value;
-        if (await setDtcMode(mode)) {
-          syc.csv.dtc.mode = mode;
-          const hint = document.getElementById('syDtcHint');
-          if (hint) hint.innerHTML = dtcHintHtml(syc.csv.dtc);
-          const ex = document.getElementById('exDtcMode');
-          if (ex) ex.textContent = DTC_LABEL[mode];
-        }
-      }
       if (e.target.closest('#exSyncBox')) {            // 行う内容のチェックを変えたら、確認を出し直してもらう
         const out = document.getElementById('exSyncOut');
         if (out && document.getElementById('exSyncConfirm')) out.innerHTML = '';

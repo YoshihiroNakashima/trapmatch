@@ -273,7 +273,9 @@ def test_species_and_deleteflag_are_shown(env):
     assert code('IMG_0004') == (0, 0)                                            # CSV に行がない
     # DateTimeCorrected は、値をそのまま出す（行によって違えば並べる。空欄は空のまま）
     assert p['csv']['has_dtc'] and items[(ST, 'IMG_0001')][10] == '2025-01-05T07:12:00Z'
-    assert items[(ST, 'IMG_0002')][10] == 'NA' and items[(ST, 'IMG_0003')][10] == '' and items[(ST, 'IMG_0004')][10] == ''
+    assert items[(ST, 'IMG_0002')][10:12] == ['NA', 0] and items[(ST, 'IMG_0003')][10:12] == ['', 0]
+    # CSV に行がない動画（D）には、これから入る値が出る（既定は「あとで入力する」の NA。区分 1）
+    assert items[(ST, 'IMG_0004')][10:12] == ['NA', 1]
     assert items[(ST, 'IMG_0005')][10] == '2025-01-05T08:00:00Z / 2025-01-05T08:00:30Z'
     assert [tm_core.species_code(v) for v in ('NA', '', ' na ', 'Add', 'ADD', 'Deer', 'Empty')] == [1, 1, 1, 2, 2, 4, 4]
     assert [tm_core.delflag_code(v) for v in ('TRUE', 'true', 'FALSE', 'False', '', 'NA')] == [2, 2, 1, 1, 4, 4]
