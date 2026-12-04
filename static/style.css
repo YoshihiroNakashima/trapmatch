@@ -145,8 +145,39 @@ main {
   font-size: 11.5px; color: var(--muted); flex: none;
 }
 .hrow { display: grid; grid-template-columns: var(--cols); min-width: var(--minw); }
-.hrow > div { padding: 5px 8px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+.hrow > div { padding: 5px 4px 5px 8px; min-width: 0; display: flex; align-items: center; gap: 3px; }
+.hrow > div > span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; flex: 1; }
 .hrow > div.src { color: var(--ink); font-weight: 700; }
+/* 列ごとの絞り込みのボタン（Excel の見出しの ▼ と同じ役目）。絞り込んでいる列は色を変える */
+.colf {
+  flex: none; width: 17px; height: 17px; padding: 0; border: 1px solid var(--line); border-radius: 3px;
+  background: var(--panel); cursor: pointer; position: relative;
+}
+.colf::before {
+  content: ""; position: absolute; left: 4px; top: 6px;
+  border: 4px solid transparent; border-top: 5px solid var(--muted); border-bottom: 0;
+}
+.colf:hover { border-color: var(--moss); }
+.colf.on { background: var(--moss); border-color: var(--moss); }
+.colf.on::before { border-top-color: #fff; }
+#colClear { margin-left: 12px; font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 46%; }
+#colMenu {
+  position: fixed; z-index: 40; width: 264px; padding: 10px; background: var(--panel);
+  border: 1px solid var(--line); border-radius: 6px; box-shadow: 0 6px 22px rgba(28, 42, 36, .18);
+  display: flex; flex-direction: column; gap: 6px;
+}
+#colMenu[hidden] { display: none; }
+#colMenu .cm-title { font-weight: 700; }
+#colMenu .hint { margin: 0; }
+#colMenu input[type="search"] { width: 100%; }
+#colMenu label { display: flex; align-items: center; gap: 6px; padding: 2px 2px; cursor: pointer; }
+#colMenu label span { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+#colMenu label i { font-style: normal; color: var(--muted); font-size: 11.5px; font-variant-numeric: tabular-nums; }
+#colMenu input[type="checkbox"] { accent-color: var(--moss); margin: 0; flex: none; }
+#colMenu .cm-all { border-bottom: 1px solid var(--line2); padding-bottom: 5px; }
+#cmList { max-height: 264px; overflow: auto; border: 1px solid var(--line2); border-radius: 4px; padding: 3px 4px; }
+#cmList label:hover { background: #f4f7f4; }
+#colMenu .cm-foot { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 #tbody { flex: 1; overflow: auto; position: relative; background: var(--panel); outline: none; }
 #spacer { width: 1px; }
 #rows { position: absolute; left: 0; top: 0; min-width: 100%; will-change: transform; }
@@ -302,3 +333,12 @@ table.grid td.act button { padding: 2px 7px; }
 
 #verNotice { padding: 7px 12px; background: var(--brick-tint); color: var(--brick); border-bottom: 1px solid #e6c2ba; font-weight: 700; flex: none; }
 #verNotice[hidden] { display: none; }
+
+/* 足す行の DateTimeCorrected の入れ方（同期の窓） */
+.dtcsel { gap: 4px 16px; }
+.dtcsel > span { font-weight: 700; flex-basis: 100%; }
+.dtcsel label { display: inline-flex; align-items: center; gap: 5px; cursor: pointer; }
+.dtcsel input { accent-color: var(--moss); margin: 0; }
+.hint.sub { margin-left: 26px; }
+/* 詳細欄: メモを同じ Station の動画すべてに入れるボタン */
+.memoact { margin: 2px 0 6px; text-align: right; font-size: 12px; }

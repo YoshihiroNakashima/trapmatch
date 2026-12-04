@@ -40,12 +40,13 @@
   const DEC_API = { '': '', k: 'keep', d: 'delete', e: 'except' };
   const DEC_CODE = { '': '', keep: 'k', delete: 'd', except: 'e' };
   const ROW_H = 28;
-  const UI_VERSION = '0.5.0';      // この画面のプログラムの版（tm_core.py の VERSION と同じにする）
+  const UI_VERSION = '0.6.0';      // この画面のプログラムの版（tm_core.py の VERSION と同じにする）
 
   const S = {
     cfg: null, ffmpeg: false, dataDir: '', season: '', data: null, busy: false,
     rows: [], byId: new Map(), view: [], cur: -1, sel: new Set(), anchor: -1,
-    filt: { mismatch: true, undecided: false, pair: null, states: 0, mask: null, station: null, q: '' },
+    // cols: 列ごとの絞り込み（列の名前 -> 選んだ値の Set）。Excel のフィルターと同じで、選んだ値の行だけを出す
+    filt: { mismatch: true, undecided: false, pair: null, states: 0, mask: null, station: null, q: '', cols: {} },
     stCount: null, stLack: [], undo: null, detail: null, detailReq: 0, speed: 1,
     nsrc: 0, full: 0, loadReq: 0, deciding: false, scanning: false,
     // 前後の動画: 絞り込んだ一覧に足した「一つ前」「一つ後」の動画（id -> 1: 一つ前、2: 一つ後、3: 両方）
@@ -268,6 +269,7 @@
     $('detail').innerHTML = ''; $('srcBtns').innerHTML = '';
     $('pairs').innerHTML = ''; $('states').innerHTML = ''; $('patterns').innerHTML = ''; $('stationList').innerHTML = '';
     $('scanInfo').textContent = ''; $('notice').hidden = true;
+    closeColMenu();
     stageMsg('一覧の動画を選ぶと、ここで再生します');
     updateToolbar(); updateStatus();
   }
@@ -303,8 +305,9 @@
       for (let b = 0; b < S.nsrc; b++) if (!c[b]) lack.push(d.sources[b].name);
       return lack.length && lack.length < S.nsrc ? lack : [];
     });
-    S.filt = { mismatch: true, undecided: false, pair: null, states: 0, mask: null, station: null, q: '' };
+    S.filt = { mismatch: true, undecided: false, pair: null, states: 0, mask: null, station: null, q: '', cols: {} };
     $('fSearch').value = '';
+    closeColMenu();
     buildHead();
     buildFilterUI();
     applyFilters();
@@ -361,27 +364,222 @@
   // ------------------------------------------------------------ 一覧の見出しと絞り込み
   function buildHead() {
     const d = S.data;
-    const extra = (S.showDtc ? ' 156px' : '') + (S.showSp ? ' 66px' : '') + (S.showDf ? ' 74px' : '');
+    const extra = (S.showDtc ? ' 160px' : '') + (S.showSp ? ' 82px' : '') + (S.showDf ? ' 96px' : '');
     // 列の順: 所在、状態、判断のあとに、CSV の内容（DateTimeCorrected、Species、DeleteFlag）、最後にメモ。
-    // 窓が狭くても、状態と判断が先に見えるようにする
-    const cols = `92px minmax(140px, 1.3fr) repeat(${S.nsrc}, 118px) minmax(104px, 170px) 48px${extra} minmax(70px, 1fr)`;
-    const minw = 92 + 140 + S.nsrc * 118 + (S.showDtc ? 156 : 0) + (S.showSp ? 66 : 0) + (S.showDf ? 74 : 0) + 104 + 48 + 70;
+    // 窓が狭くても、状態と判断が先に見えるようにする。見出しには、列ごとの絞り込みのボタンが付く
+    const cols = `100px minmax(140px, 1.3fr) repeat(${S.nsrc}, 118px) minmax(104px, 170px) 62px${extra} minmax(76px, 1fr)`;
+    const minw = 100 + 140 + S.nsrc * 118 + (S.showDtc ? 160 : 0) + (S.showSp ? 82 : 0) + (S.showDf ? 96 : 0) + 104 + 62 + 76;
     document.documentElement.style.setProperty('--cols', cols);
     document.documentElement.style.setProperty('--minw', minw + 'px');
-    let h = '<div class="hrow"><div>Station</div><div>ファイル名</div>';
-    for (const s of d.sources) {
+    const fb = (col, name) => `<button class="colf" data-colf="${col}" title="${esc(name)} の値で絞り込む" aria-label="${esc(name)} の値で絞り込む"></button>`;
+    let h = `<div class="hrow"><div><span>Station</span>${fb('st', 'Station')}</div><div><span>ファイル名</span>${fb('fn', 'ファイル名')}</div>`;
+    d.sources.forEach((s, b) => {
       const dirs = s.type === 'folder' && s.dirs && s.dirs.length ? '\nSeason フォルダ: ' + s.dirs.join('、') : '';
       // 場所が複数ある保存場所（NAS が 2 台など）では、この Season があった場所を先に示す
       const where = s.type === 'folder' && s.found && s.found.length ? s.found.join('\n') : (s.paths || [s.path]).join('\n');
-      h += `<div class="src" title="${esc(where + dirs)}">${esc(s.name)}</div>`;
-    }
-    h += '<div>状態</div><div>判断</div>';
-    if (S.showDtc) h += '<div title="CSV の DateTimeCorrected 列の値。1 本の動画に行が複数あって値が違うときは、/ で並べます">DateTimeCorrected</div>';
-    if (S.showSp) h += '<div title="CSV の Species 列。NA、Add、そのほかの種名（Others）のどれか">Species</div>';
-    if (S.showDf) h += '<div title="CSV の DeleteFlag 列">DeleteFlag</div>';
-    h += '<div>メモ</div></div>';
+      h += `<div class="src"><span title="${esc(where + dirs)}">${esc(s.name)}</span>${fb('src' + b, s.name)}</div>`;
+    });
+    h += `<div><span>状態</span>${fb('state', '状態')}</div><div><span>判断</span>${fb('dec', '判断')}</div>`;
+    if (S.showDtc) h += `<div><span title="CSV の DateTimeCorrected 列の値。1 本の動画に行が複数あって値が違うときは、/ で並べます">DateTimeCorrected</span>${fb('dtc', 'DateTimeCorrected')}</div>`;
+    if (S.showSp) h += `<div><span title="CSV の Species 列。NA、Add、そのほかの種名（Others）のどれか">Species</span>${fb('sp', 'Species')}</div>`;
+    if (S.showDf) h += `<div><span title="CSV の DeleteFlag 列">DeleteFlag</span>${fb('df', 'DeleteFlag')}</div>`;
+    h += `<div><span>メモ</span>${fb('memo', 'メモ')}</div></div>`;
     $('thead').innerHTML = h;
+    syncColButtons();
   }
+
+  // ------------------------------------------------------------ 列ごとの絞り込み（Excel のフィルターと同じ使い方）
+  const EMPTY = '（空欄）', NOROW = '（CSV に行なし）', ABSENT = 'なし';
+  function colName(col) {
+    if (col.slice(0, 3) === 'src') return S.data.sources[Number(col.slice(3))].name;
+    return { st: 'Station', fn: 'ファイル名', state: '状態', dec: '判断', dtc: 'DateTimeCorrected', sp: 'Species', df: 'DeleteFlag', memo: 'メモ' }[col];
+  }
+  // その行の、列の値（絞り込みに使う名前）。値が複数ある列は配列で返す
+  function colKeys(col, r) {
+    switch (col) {
+      case 'st': return S.data.stations[r.st];
+      case 'fn': return r.stem;
+      case 'dec': return DEC[r.dec];
+      case 'memo': return r.memo || EMPTY;
+      case 'state': {
+        const out = [];
+        for (const s of STATE_DEFS) if (r.flags & s[0]) out.push(s[1]);
+        return out.length ? out : '一致';
+      }
+      case 'sp': {
+        if (!r.sp) return NOROW;
+        const out = [];
+        if (r.sp & 1) out.push('NA');
+        if (r.sp & 2) out.push('Add');
+        if (r.sp & 4) out.push('Others');
+        return out;
+      }
+      case 'df': {
+        if (!r.df) return NOROW;
+        const out = [];
+        if (r.df & 2) out.push('TRUE');
+        if (r.df & 1) out.push('FALSE');
+        if (r.df & 4) out.push('NA');
+        return out;
+      }
+      case 'dtc': {
+        // 日時は日ごとにまとめる（Excel が日付をまとめて出すのと同じ）。日時でない値（NA など）はそのまま
+        if (!r.dtc) return (r.mask & ~S.folderMask) ? EMPTY : NOROW;
+        const day = (v) => { const m = /^\d{4}[-/]\d{1,2}[-/]\d{1,2}/.exec(v); return m ? m[0] : v; };
+        return r.dtc.indexOf(' / ') < 0 ? day(r.dtc) : Array.from(new Set(r.dtc.split(' / ').map(day)));
+      }
+      default: {
+        const c = r.cells[Number(col.slice(3))];
+        return c ? (c[0] ? c[0].toUpperCase() : '拡張子なし') : ABSENT;
+      }
+    }
+  }
+  function colPass(r, col, vals) {
+    const k = colKeys(col, r);
+    if (typeof k === 'string') return vals.has(k);
+    for (const x of k) if (vals.has(x)) return true;
+    return false;
+  }
+  // 絞り込みに当てはまるか。skipCol の列の絞り込みは見ない（その列の値の一覧を作るとき）。Station の選択は別に見る
+  function passes(r, skipCol) {
+    const f = S.filt;
+    if (f.mismatch && !(r.flags & NEEDS)) return false;
+    if (f.undecided && r.dec) return false;
+    if (f.mask !== null && r.mask !== f.mask) return false;
+    if (f.pair && !pairDiff(r, f.pair[0], f.pair[1])) return false;
+    if (f.states && !(r.flags & f.states) && !((f.states & OKBIT) && !(r.flags & NEEDS))) return false;
+    if (f.qL && r.stemL.indexOf(f.qL) < 0) return false;
+    for (const col in f.cols) if (col !== skipCol && !colPass(r, col, f.cols[col])) return false;
+    return true;
+  }
+  function syncColButtons() {
+    const cols = S.filt.cols;
+    for (const b of document.querySelectorAll('#thead .colf')) {
+      const on = !!cols[b.dataset.colf];
+      b.classList.toggle('on', on);
+      b.title = `${colName(b.dataset.colf)} の値で絞り込む` + (on ? `（${nf(cols[b.dataset.colf].size)} 個の値を選択中）` : '');
+    }
+    const names = Object.keys(cols).map(colName);
+    const el = $('colClear');
+    el.hidden = !names.length;
+    el.textContent = names.length ? `列の絞り込みを解除（${names.join('、')}）` : '';
+  }
+
+  const CM = { col: '', values: [], checked: new Set(), shown: [] };
+  const CM_MAX = 500;      // 値の一覧に出す数。これより多い列（ファイル名など）は、検索で絞る
+  function closeColMenu() {
+    const m = $('colMenu');
+    if (m && !m.hidden) { m.hidden = true; CM.col = ''; }
+  }
+  function colValues(col) {
+    const count = new Map();
+    const f = S.filt;
+    for (const r of S.rows) {
+      if (!passes(r, col) || (f.station !== null && r.st !== f.station)) continue;
+      const k = colKeys(col, r);
+      if (typeof k === 'string') count.set(k, (count.get(k) || 0) + 1);
+      else for (const x of k) count.set(x, (count.get(x) || 0) + 1);
+    }
+    let order = null;
+    if (col === 'st') order = new Map(S.data.stations.map((n, i) => [n, i]));
+    else if (col === 'state') order = new Map(STATE_DEFS.map((s, i) => [s[1], i]).concat([['一致', 99]]));
+    else if (col === 'dec') order = new Map(['未判断', '残す', '削除する', '例外として残す'].map((n, i) => [n, i]));
+    const special = new Set([EMPTY, NOROW, ABSENT, 'NA']);
+    const cmp = new Intl.Collator('ja', { numeric: true }).compare;
+    return Array.from(count.entries()).sort((a, b) => order ? order.get(a[0]) - order.get(b[0])
+      : (special.has(b[0]) - special.has(a[0])) || cmp(a[0], b[0]));
+  }
+  function renderColList() {
+    const q = $('cmSearch').value.trim().toLowerCase();
+    CM.shown = q ? CM.values.filter((v) => v[0].toLowerCase().indexOf(q) >= 0) : CM.values;
+    const n = CM.shown.length;
+    const nOn = CM.shown.reduce((a, v) => a + CM.checked.has(v[0]), 0);
+    const all = $('cmAll');
+    all.checked = n > 0 && nOn === n;
+    all.indeterminate = nOn > 0 && nOn < n;
+    all.disabled = !n;
+    $('cmAllText').textContent = q ? `（検索に合う ${nf(n)} 個をすべて選択）` : '（すべて選択）';
+    $('cmList').innerHTML = CM.shown.slice(0, CM_MAX).map((v, i) =>
+      `<label><input type="checkbox" data-i="${i}"${CM.checked.has(v[0]) ? ' checked' : ''}><span title="${esc(v[0])}">${esc(v[0])}</span><i>${nf(v[1])}</i></label>`).join('') ||
+      '<p class="hint">当てはまる値がありません</p>';
+    $('cmMore').hidden = n <= CM_MAX;
+    $('cmMore').textContent = n > CM_MAX ? `ほかに ${nf(n - CM_MAX)} 個あります。検索で絞ってください（「すべて選択」は、ここに出ていない値にも働きます）。` : '';
+    $('cmOk').disabled = !nOn;
+  }
+  function openColMenu(btn) {
+    const col = btn.dataset.colf;
+    if (!S.data) return;
+    if (CM.col === col) { closeColMenu(); return; }
+    CM.col = col;
+    CM.values = colValues(col);
+    const cur = S.filt.cols[col];
+    CM.checked = new Set(CM.values.filter((v) => !cur || cur.has(v[0])).map((v) => v[0]));
+    $('cmTitle').textContent = `${colName(col)} で絞り込む`;
+    $('cmHint').textContent = col === 'dtc' ? '日時は、日ごとにまとめて出しています。' : col === 'fn' ? '値が多いので、検索で絞ってから選べます。' : '';
+    $('cmHint').hidden = !$('cmHint').textContent;
+    $('cmSearch').value = '';
+    $('cmClear').hidden = !cur;
+    const m = $('colMenu');
+    m.hidden = false;
+    renderColList();
+    // 見出しのすぐ下に出す。右にはみ出すときは左へ寄せる
+    const rc = btn.parentElement.getBoundingClientRect();
+    const w = m.offsetWidth, hgt = m.offsetHeight;
+    m.style.left = Math.max(4, Math.min(rc.left, window.innerWidth - w - 8)) + 'px';
+    m.style.top = Math.max(4, Math.min(rc.bottom + 2, window.innerHeight - hgt - 8)) + 'px';
+    $('cmSearch').focus();
+  }
+  function applyColMenu() {
+    const col = CM.col;
+    if (!col) return;
+    const picked = CM.shown.filter((v) => CM.checked.has(v[0])).map((v) => v[0]);
+    if (!picked.length) return;
+    // 出ている値をすべて選んだまま（検索もしていない）なら、絞り込みなしと同じ
+    if (picked.length === CM.values.length) delete S.filt.cols[col];
+    else S.filt.cols[col] = new Set(picked);
+    closeColMenu();
+    applyFilters();
+    $('tbody').focus({ preventScroll: true });
+  }
+  function clearColFilter(col) {
+    if (col) delete S.filt.cols[col]; else S.filt.cols = {};
+    closeColMenu();
+    applyFilters();
+  }
+  $('thead').addEventListener('click', (e) => { const b = e.target.closest('.colf'); if (b) { e.stopPropagation(); openColMenu(b); } });
+  $('colMenu').addEventListener('input', (e) => { if (e.target.id === 'cmSearch') renderColList(); });
+  $('colMenu').addEventListener('change', (e) => {
+    const t = e.target;
+    if (t.id === 'cmAll') {
+      // 検索しているときは、検索に合う値だけを選ぶ（Excel と同じ）
+      if ($('cmSearch').value.trim() && t.checked) CM.checked = new Set();
+      for (const v of CM.shown) { if (t.checked) CM.checked.add(v[0]); else CM.checked.delete(v[0]); }
+    } else if (t.dataset.i !== undefined) {
+      const k = CM.shown[Number(t.dataset.i)][0];
+      if (t.checked) CM.checked.add(k); else CM.checked.delete(k);
+    } else return;
+    renderColList();
+  });
+  $('colMenu').addEventListener('click', (e) => {
+    const id = e.target.id;
+    if (id === 'cmOk') applyColMenu();
+    else if (id === 'cmCancel') closeColMenu();
+    else if (id === 'cmClear') clearColFilter(CM.col);
+  });
+  $('colMenu').addEventListener('keydown', (e) => {
+    e.stopPropagation();           // 一覧のキー操作（K、D など）に渡さない
+    if (e.key === 'Escape') { closeColMenu(); $('tbody').focus({ preventScroll: true }); }
+    else if (e.key === 'Enter' && e.target.id === 'cmSearch') {
+      // 検索してそのまま Enter: 検索に合う値だけで絞り込む
+      if ($('cmSearch').value.trim()) CM.checked = new Set(CM.shown.map((v) => v[0]));
+      if (CM.shown.length) applyColMenu();
+    }
+  });
+  document.addEventListener('mousedown', (e) => {
+    if (!$('colMenu').hidden && !e.target.closest('#colMenu') && !e.target.closest('.colf')) closeColMenu();
+  });
+  window.addEventListener('resize', closeColMenu);
+  $('colClear').addEventListener('click', () => clearColFilter(''));
 
   function pairDiff(r, i, j) {
     const a = r.cells[i], b = r.cells[j];
@@ -448,19 +646,14 @@
   function applyFilters() {
     if (!S.data) return;
     const f = S.filt;
-    const q = f.q.trim().toLowerCase();
+    f.qL = f.q.trim().toLowerCase();
     const keep = curRow();
     let view = [];
     const stCount = new Int32Array(S.data.stations.length);
     const rows = S.rows;
     for (let i = 0; i < rows.length; i++) {
       const r = rows[i];
-      if (f.mismatch && !(r.flags & NEEDS)) continue;
-      if (f.undecided && r.dec) continue;
-      if (f.mask !== null && r.mask !== f.mask) continue;
-      if (f.pair && !pairDiff(r, f.pair[0], f.pair[1])) continue;
-      if (f.states && !(r.flags & f.states) && !((f.states & OKBIT) && !(r.flags & NEEDS))) continue;
-      if (q && r.stemL.indexOf(q) < 0) continue;
+      if (!passes(r, null)) continue;
       stCount[r.st]++;
       if (f.station !== null && r.st !== f.station) continue;
       view.push(i);
@@ -475,6 +668,7 @@
     $('spacer').style.height = (view.length * ROW_H) + 'px';
     renderStations();
     syncFilterUI();
+    syncColButtons();
     if (cur >= 0) {
       S.cur = cur; S.anchor = cur;
       S.sel.clear(); S.sel.add(keep.id);
@@ -604,6 +798,11 @@
     scrollRaf = requestAnimationFrame(() => { scrollRaf = 0; renderRows(); });
   });
   window.addEventListener('resize', renderRows);
+  // 見出しのほうが横に動いたとき（見出しのボタンにキーボードで移ったときなど）は、一覧も同じだけ動かす
+  $('thead').addEventListener('scroll', () => {
+    const tb = $('tbody'), x = $('thead').scrollLeft;
+    if (tb.scrollLeft !== x) tb.scrollLeft = x;
+  });
 
   function updateToolbar() {
     const n = S.nreal;
@@ -691,7 +890,7 @@
     S.deciding = true;
     try {
       await api('/api/decide', { season: S.season, ids: targets.map((r) => r.id), decision: DEC_API[code] });
-      S.undo = prev;
+      S.undo = { kind: 'dec', pairs: prev };
       $('btnUndo').disabled = false;
     } catch (e) {
       toast('判断を保存できませんでした: ' + e.message, true);
@@ -739,15 +938,72 @@
   }
   async function undo() {
     if (!S.undo || blockedByScan()) return;
-    const pairs = S.undo;
+    const { kind, pairs } = S.undo;
     S.undo = null;
     $('btnUndo').disabled = true;
+    if (kind === 'memo') {
+      // まとめて入れたメモを、入れる前の内容に戻す
+      try {
+        await flushSaves();
+        await api('/api/memo', { season: S.season, pairs });
+        for (const [id, m] of pairs) { const r = S.byId.get(id); if (r) r.memo = m; }
+        const cur = S.detail && pairs.find((x) => x[0] === S.detail.id);
+        if (cur) { S.detail.memo = cur[1]; const el = $('memo'); if (el) el.value = cur[1]; }
+        renderRows();
+        toast(`${nf(pairs.length)} 本のメモを元に戻しました`);
+      } catch (e) { toast('元に戻せませんでした: ' + e.message, true); }
+      return;
+    }
     try {
       await api('/api/decide', { season: S.season, pairs });
       for (const [id, d] of pairs) { const r = S.byId.get(id); if (r) r.dec = DEC_CODE[d] || ''; }
       renderRows(); updateStatus(); syncDecideButtons();
       toast(`${nf(pairs.length)} 本の判断を元に戻しました`);
     } catch (e) { toast('元に戻せませんでした: ' + e.message, true); }
+  }
+  // 詳細欄のメモを、同じ Station の動画すべてに入れる
+  async function memoToStation() {
+    const d = S.detail;
+    const r0 = d && S.byId.get(d.id);
+    if (!r0 || blockedByScan()) return;
+    if (S.ctx.has(d.id)) { toast(CTX_LOCKED); return; }
+    await flushSaves();
+    const memo = $('memo').value;
+    const station = S.data.stations[r0.st];
+    const same = S.rows.filter((r) => r.st === r0.st);
+    const nSame = same.filter((r) => r.memo === memo).length;
+    const nOther = same.filter((r) => r.memo && r.memo !== memo).length;
+    const nEmpty = same.length - nSame - nOther;
+    if (!nOther && !nEmpty) { toast(`${station} の動画は、すでにすべて同じメモです`); return; }
+    const shown = memo.length > 120 ? memo.slice(0, 120) + '…' : memo;
+    let h = `<h2>メモをまとめて入れる</h2><p>${esc(station)} の動画 ${nf(same.length)} 本（この Season の、この Station のすべての動画）に、次のメモを入れます。</p>` +
+      (memo ? `<div class="result">${esc(shown)}</div>` : '<div class="warnbox">メモが空です。この Station の動画のメモを消します。</div>');
+    if (memo) {
+      h += `<p>メモが空の ${nf(nEmpty)} 本に入れます。` + (nSame ? `すでに同じメモの ${nf(nSame)} 本は変わりません。` : '') + '</p>';
+      if (nOther) {
+        h += `<label class="setrow"><input type="checkbox" id="memoOver">別のメモが入っている ${nf(nOther)} 本も、このメモに書き換える</label>` +
+          `<p class="hint">チェックしなければ、その ${nf(nOther)} 本のメモはそのままにします。</p>`;
+      }
+    } else {
+      h += `<p>メモが入っている ${nf(nOther)} 本のメモを消します。</p>`;
+    }
+    h += '<p class="hint">実行のあと、一覧の上の「元に戻す」で戻せます。</p>' +
+      `<div class="mfoot"><button data-close>やめる</button><button class="primary" id="memoGo"${memo && !nEmpty && nOther ? ' disabled' : ''}>${memo ? '入れる' : 'メモを消す'}</button></div>`;
+    const box = openModal(h, true);
+    const over = box.querySelector('#memoOver'), go = box.querySelector('#memoGo');
+    if (over) over.addEventListener('change', () => { go.disabled = !nEmpty && !over.checked; });
+    box.querySelector('[data-close]').addEventListener('click', closeModal);
+    go.addEventListener('click', async () => {
+      go.disabled = true;
+      try {
+        const res = await api('/api/memo', { season: S.season, id: d.id, memo, overwrite: !memo || !!(over && over.checked) });
+        for (const [id] of res.changed) { const r = S.byId.get(id); if (r) r.memo = memo; }
+        closeModal();
+        renderRows();
+        if (res.changed.length) { S.undo = { kind: 'memo', pairs: res.changed }; $('btnUndo').disabled = false; }
+        toast(`${nf(res.changed.length)} 本にメモを入れました` + (res.kept ? `（別のメモがある ${nf(res.kept)} 本はそのまま）` : ''));
+      } catch (e) { toast('メモを入れられませんでした: ' + e.message, true); go.disabled = false; }
+    });
   }
   for (const b of document.querySelectorAll('#toolbar [data-bulk]')) b.addEventListener('click', () => bulkDecide(b.dataset.bulk));
   $('btnUndo').addEventListener('click', undo);
@@ -815,6 +1071,18 @@
     }
     return h;
   }
+  // CSV に足す行の DateTimeCorrected に入る値の説明（入れ方は「書き出しと実行」の同期の欄で選ぶ）
+  function dtcFillHint(f) {
+    const where = '入れ方は「書き出しと実行」の同期の欄で変えられます。';
+    if (f.origin === 'same') return `<p class="hint">空欄の DateTimeCorrected には、DateTime と同じ <b>${esc(f.text)}</b> が入ります（動画の日時のまま）。${where}</p>`;
+    if (f.origin === 'prev' || f.origin === 'next') {
+      return `<p class="hint">空欄の DateTimeCorrected には <b>${esc(f.text)}</b> が入ります。一つ${f.origin === 'prev' ? '前' : '後'}の動画（${esc(f.ref.stem)}）の補正（${esc(f.ref.offset)}）を適用します` +
+        (f.origin === 'next' ? '（この Station で、前に補正の分かる動画がないため）' : '') + `。${where}</p>`;
+    }
+    if (f.origin === 'none') return `<p class="hint">空欄の DateTimeCorrected には <b>NA</b> が入ります（同じ Station に、補正の分かる動画がないため）。${where}</p>`;
+    if (f.origin === 'nodt') return `<p class="hint">空欄の DateTimeCorrected には <b>NA</b> が入ります（DateTime が日時でないため）。${where}</p>`;
+    return `<p class="hint">空欄の DateTimeCorrected には <b>NA</b> が入ります（あとで入力する設定）。${where}</p>`;
+  }
   // DateTime の取得元を切り替えて保存する
   async function setDtSource(value) {
     const cfg = JSON.parse(JSON.stringify(S.cfg));
@@ -857,7 +1125,7 @@
         note.innerHTML = `${ctxTags(cx)}表示中の動画の${cx === 3 ? '前後' : cx === 1 ? '一つ前' : '一つ後'}にある動画です。確認用に表示しているので、判断とメモは変えられません（絞り込みを外すと変えられます）。`;
       }
     }
-    for (const el of document.querySelectorAll('#detail .decide button, #detail #memo, #detail input[name="pick"], #addrow input')) {
+    for (const el of document.querySelectorAll('#detail .decide button, #detail #memo, #detail #memoStation, #detail input[name="pick"], #addrow input')) {
       el.disabled = !!cx;
     }
   }
@@ -872,6 +1140,7 @@
       '<button data-dec="k" class="k">残す<kbd>K</kbd></button><button data-dec="d" class="d">削除する<kbd>D</kbd></button>' +
       '<button data-dec="e" class="e">例外<kbd>E</kbd></button><button data-dec="" class="u">未判断<kbd>U</kbd></button></div>';
     h += `<textarea id="memo" placeholder="メモ（判断の理由など）">${esc(d.memo)}</textarea>`;
+    h += `<div class="memoact"><button class="link" id="memoStation" title="この Season の、同じ Station の動画すべてに、上のメモを入れます">${esc(d.station)} の動画すべてに、このメモを入れる</button></div>`;
     h += '<div class="dsec"><h4>保存場所ごとの状況</h4>';
     let csvInfo = null;
     for (const s of d.sources) {
@@ -935,6 +1204,7 @@
       h += '<div class="dsec"><h4>CSV に足す行</h4>' +
         `<p class="hint">「残す」と判断すると、Season、Station、File（${esc(d.ref.name)}）を埋めた行が、「書き出しと実行」の同期で CSV に入ります。</p>`;
       if (data.csv.has_dt && d.fill) h += fillHint(d);
+      if (d.fill_dtc) h += dtcFillHint(d.fill_dtc);
       const defs = d.defaults || data.csv.defaults || {};
       if (Object.keys(defs).length) {
         h += '<p class="hint">ほかの列は、空欄のままにすると薄い字の既定値が入ります（既定値は「保存場所と設定」で変えられます）。</p>';
@@ -944,9 +1214,15 @@
       const placeNames = new Set(S.cfg.sources.filter((x) => x.type === 'folder' && x.col).map((x) => x.col.trim().toLowerCase()));
       data.csv.header.forEach((name, i) => {
         if (fixed.has(i) || placeNames.has(name.trim().toLowerCase())) return;
-        const isDt = name.trim().toLowerCase() === 'datetime';
+        const low = name.trim().toLowerCase();
+        const isDt = low === 'datetime';
         const val = d.csv_fields[name] || '';
-        const ph = isDt ? ((d.fill && d.fill.text) || 'NA') : (defs[i] || '');
+        const ref = d.fill_dtc && d.fill_dtc.ref;
+        // 空欄のままにしたときに入る値を、薄い字で出す
+        const ph = isDt ? ((d.fill && d.fill.text) || 'NA')
+          : low === 'datetimecorrected' && d.fill_dtc ? d.fill_dtc.text
+            : ref && low === 'datetimeisok' && ref.isok ? ref.isok
+              : ref && low === 'datetimechange' && ref.change ? ref.change : (defs[i] || '');
         h += `<label>${esc(name)}</label><input type="text" data-col="${esc(name)}" value="${esc(val)}"` +
           (ph ? ` placeholder="${esc(ph)}"` : '') + '>';
       });
@@ -962,6 +1238,7 @@
     const b = e.target.closest('button');
     if (!b || !S.detail) return;
     if (b.dataset.dec !== undefined) { decide(b.dataset.dec); return; }
+    if (b.id === 'memoStation') { memoToStation(); return; }
     if (b.dataset.dtsrc) {
       if (await setDtSource(b.dataset.dtsrc)) toast('埋め込みがないときは、ファイルの更新日時を使う設定にしました');
       return;
@@ -1257,8 +1534,9 @@
     searchTimer = setTimeout(() => { S.filt.q = v; applyFilters(); }, 120);
   });
   $('btnClear').addEventListener('click', () => {
-    S.filt = { mismatch: false, undecided: false, pair: null, states: 0, mask: null, station: null, q: '' };
+    S.filt = { mismatch: false, undecided: false, pair: null, states: 0, mask: null, station: null, q: '', cols: {} };
     $('fSearch').value = '';
+    closeColMenu();
     applyFilters();
   });
 
@@ -1595,6 +1873,7 @@
       const pl = placeCols(c);
       h += `<label class="setrow"><input type="checkbox" id="syCsv"${nCsv || cv.add_undecided || pl.length ? ' checked' : ' disabled'}>CSV を更新する<b id="syCsvN">${parts.join('、')}</b></label>`;
       if (cv.add_undecided) h += `<label class="setrow sub"><input type="checkbox" id="syUndecided">まだ判断していない動画の行も足す<b>${nf(cv.add_undecided)} 本</b></label>`;
+      if (cv.dtc && cv.dtc.has) h += dtcHtml(cv.dtc);
       if (c.places && c.places.cols.length) {
         h += `<label class="setrow sub"><input type="checkbox" id="syPlaces"${pl.length ? ' checked' : ' disabled'}>動画がある保存場所を書く<b id="syPlacesN">${pl.length ? placeText(pl) : '書ける列がありません'}</b></label>`;
         h += `<p class="hint">動画の操作が済んだあとに走査をやり直し、この Season の行（${nf(c.places.rows)} 行）に、実際にある場所を書きます。その保存場所に動画がない行は ${esc(c.places.absent)} です` +
@@ -1630,6 +1909,55 @@
       `<button data-ex="plan"${c.blocks.length ? ' disabled' : ''}>計画を書き出す（確認用）</button></div>`;
     return h;
   }
+  // 足す行の DateTimeCorrected の入れ方（3 通り）と、その説明
+  const DTC_LABEL = { same: '動画の日時のまま入れる', prev: '一つ前の動画の補正を適用する', na: 'あとで入力する（NA を入れる）' };
+  function dtcHintHtml(dt) {
+    if (dt.mode === 'same') return 'DateTime と同じ値を入れます（カメラの時計が合っているとき）。';
+    if (dt.mode === 'na') return 'NA を入れます。日時の補正は、あとで CSV の側で入力してください。';
+    let h = '同じ Station で一つ前にある動画の「DateTimeCorrected と DateTime の差」を、足す行の DateTime に足して入れます' +
+      '（前に動画がなければ、一つ後の動画）。DateTimeIsOk と DateTimeChange も、その動画と同じ値にします。';
+    if (dt.n) {
+      h += `<br>判断済みの ${nf(dt.n)} 本では、補正なし（DateTime と同じ）<b>${nf(dt.zero)}</b> 本、補正あり <b>${nf(dt.shift)}</b> 本` +
+        (dt.none ? `、同じ Station に補正の分かる動画がなく NA になるもの <b>${nf(dt.none)}</b> 本` : '') +
+        (dt.next ? `（一つ後の動画をもとにするもの ${nf(dt.next)} 本を含みます）` : '') + '。';
+      if (dt.by.length) {
+        h += '<br>補正ありの内訳: ' + dt.by.map((x) => `${esc(x[0])} ${esc(x[1])} が ${nf(x[2])} 本`).join('、') +
+          (dt.by_more ? `、ほか ${nf(dt.by_more)} 件` : '') + '。';
+      }
+    }
+    return h;
+  }
+  function dtcHtml(dt) {
+    return '<div class="setrow sub dtcsel" id="syDtcBox"><span>足す行の DateTimeCorrected</span>' +
+      ['same', 'prev', 'na'].map((m) =>
+        `<label><input type="radio" name="syDtc" value="${m}"${dt.mode === m ? ' checked' : ''}>${DTC_LABEL[m]}</label>`).join('') +
+      `</div><p class="hint sub" id="syDtcHint">${dtcHintHtml(dt)}</p>`;
+  }
+  // 入れ方を切り替えて保存する
+  async function setDtcMode(value) {
+    const cfg = JSON.parse(JSON.stringify(S.cfg));
+    cfg.settings.dtc_mode = value;
+    try {
+      const r = await api('/api/config', cfg);
+      S.cfg = r.config;
+    } catch (e) { toast('設定を保存できませんでした: ' + e.message, true); return false; }
+    refreshDetailOnly();
+    return true;
+  }
+  function dtcResultHtml(x, n) {
+    if (!x || !n) return '';
+    const p = [];
+    if (x.same) p.push(`動画の日時のまま ${nf(x.same)} 行`);
+    if (x.zero) p.push(`一つ前の動画の補正がなく DateTime と同じ ${nf(x.zero)} 行`);
+    if (x.shift) p.push(`一つ前の動画の補正を足した ${nf(x.shift)} 行`);
+    if (x.typed) p.push(`行ごとに入力した値 ${nf(x.typed)} 行`);
+    const na = x.na + x.none + x.nodt;
+    if (na) {
+      p.push(`NA ${nf(na)} 行` + (x.none || x.nodt ? '（' + [x.none ? `同じ Station に補正の分かる動画がない ${nf(x.none)} 行` : '',
+        x.nodt ? `DateTime が日時でない ${nf(x.nodt)} 行` : ''].filter(Boolean).join('、') + '）' : ''));
+    }
+    return `<div>足した行の DateTimeCorrected: ${p.join('、')}</div>`;
+  }
   // 同期で書く、保存場所の列（書けるものだけ）
   function placeCols(c) {
     return c.places ? c.places.cols.filter((x) => !x.note) : [];
@@ -1644,6 +1972,10 @@
     if (o.csv && cv) {
       const nAdd = cv.add_keep + cv.add_delete + (o.undecided_rows ? cv.add_undecided : 0);
       lines.push(`CSV（${esc(cv.path)}）: ${nf(nAdd)} 行を足し、${nf(cv.has_delflag ? cv.flag_rows : 0)} 行の DeleteFlag を TRUE にします。書き込む前に控えを作ります。`);
+      if (nAdd && cv.dtc && cv.dtc.has) {
+        lines.push(`足す行の DateTimeCorrected: ${DTC_LABEL[cv.dtc.mode]}` +
+          (cv.dtc.mode === 'prev' && cv.dtc.n ? `（補正あり ${nf(cv.dtc.shift)} 本、補正なし ${nf(cv.dtc.zero)} 本、決められず NA ${nf(cv.dtc.none)} 本）` : '') + '。');
+      }
       const pl = placeCols(c);
       if (o.places && pl.length) {
         const fresh = pl.filter((x) => !x.exists).map((x) => esc(x.col));
@@ -1665,6 +1997,7 @@
     if (cr) {
       x += `<div>CSV: ${nf(cr.added)} 行を足し（うち DeleteFlag が TRUE のもの ${nf(cr.added_true)} 行）、` +
         `${nf(cr.flagged)} 行の DeleteFlag を TRUE にしました` + (cr.marked ? `。印を付けた行 ${nf(cr.marked)} 行` : '') + '</div>';
+      x += dtcResultHtml(cr.dtc, cr.added);
       if ((cr.added || cr.flagged || cr.marked) && !cr.refresh_error) {
         const okAll = cr.verified === cr.added && (cr.flag_verified === undefined || cr.flag_verified === cr.flag_items);
         x += okAll ? '<div>CSV を読み直して、足した行と DeleteFlag が読めることを確かめました。</div>'
@@ -1779,6 +2112,7 @@
         markRowHtml(counts) +
         (counts.has_dt ? dtSourceHtml(counts)
           : '<p class="hint">この CSV には DateTime 列がないため、撮影日時は入りません。</p>') +
+        (counts.has_dtc ? `<p class="hint">追加する行の DateTimeCorrected は、上の同期の欄で選んだ入れ方（<b id="exDtcMode">${DTC_LABEL[counts.dtc_mode]}</b>）になります。</p>` : '') +
         addDefaultsHtml(counts) +
         '<div class="setrow"><button data-ex="csv">更新後の CSV を書き出す</button>' +
         (counts.has_dt ? '<button data-ex="dtcheck">埋め込みの日時を既存の DateTime と突き合わせる</button>' : '') + '</div><div id="exCsv"></div>';
@@ -1796,6 +2130,17 @@
     const box = openModal(h);
     box.onchange = async (e) => {
       if (e.target.id === 'exDtSrc') setDtSource(e.target.value);
+      if (e.target.name === 'syDtc' && syc && syc.csv && syc.csv.dtc) {
+        // 入れ方を切り替えたら保存して、説明を出し直す
+        const mode = e.target.value;
+        if (await setDtcMode(mode)) {
+          syc.csv.dtc.mode = mode;
+          const hint = document.getElementById('syDtcHint');
+          if (hint) hint.innerHTML = dtcHintHtml(syc.csv.dtc);
+          const ex = document.getElementById('exDtcMode');
+          if (ex) ex.textContent = DTC_LABEL[mode];
+        }
+      }
       if (e.target.closest('#exSyncBox')) {            // 行う内容のチェックを変えたら、確認を出し直してもらう
         const out = document.getElementById('exSyncOut');
         if (out && document.getElementById('exSyncConfirm')) out.innerHTML = '';
@@ -1892,7 +2237,8 @@
                 `<div>追加 ${nf(r.added)} 行、削除 ${nf(r.removed)} 行、拡張子の更新 ${nf(r.ext_updated)} 行</div>` +
                 (r.mark_items ? `<div>${esc(r.mark_col)} 列に「${esc(r.mark_text)}」と書いた行 ${nf(r.marked)} 行` +
                   (r.mark_kept ? `（すでに入っていた ${nf(r.mark_kept)} 行はそのまま）` : '') + '</div>' : '') +
-                (r.added ? `<div>追加した行の DateTime: 埋め込まれた撮影日時から ${nf(r.added_embedded)} 行、ファイルの更新日時から ${nf(r.added_mtime)} 行、NA ${nf(r.added_na)} 行</div>` : '')) +
+                (r.added ? `<div>追加した行の DateTime: 埋め込まれた撮影日時から ${nf(r.added_embedded)} 行、ファイルの更新日時から ${nf(r.added_mtime)} 行、NA ${nf(r.added_na)} 行</div>` : '') +
+                dtcResultHtml(r.dtc, r.added)) +
                 (r.added_unreadable ? `<div class="warnbox">追加した行のうち ${nf(r.added_unreadable)} 本は、動画を読めなかったため DateTime が NA になっています。保存場所の接続を確かめて、もう一度書き出してください。</div>` : '') +
                 (r.removed_path ? resultHtml('削除した行の控え', r.removed_path) : '') +
                 `<p class="hint">内容を確かめてから、元の CSV（${esc(r.source)}）と置き換えてください。置き換えたあとは再走査すると反映されます。</p>`;

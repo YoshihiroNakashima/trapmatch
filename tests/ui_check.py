@@ -513,7 +513,7 @@ def main():
             check('2 個のフォルダ（N250102_P01、N250102_P02）を N250102 としてまとめています' in note
                   and '1 個の Station が複数のフォルダにあり' in note, 'まとめたフォルダの名前を知らせる（%s）' % note.replace('\n', ' / '))
             check('NAS' not in note, 'フォルダ名が Season 名と同じ保存場所は、知らせに出さない')
-            check('Season フォルダ: N250102_P01、N250102_P02' in page.get_attribute('#thead .src', 'title'), '見出しの補足にフォルダ名が出る')
+            check('Season フォルダ: N250102_P01、N250102_P02' in page.get_attribute('#thead .src span', 'title'), '見出しの補足にフォルダ名が出る')
             got = page.evaluate("TM.S.rows.map(r => TM.S.data.stations[r.st] + '/' + r.stem + ':' + r.flags)")
             check(got == ['BSN0001/IMG_0001:12', 'BSN0001/IMG_0002:0', 'BSN0003/IMG_0001:0', 'BSN0003/IMG_0002:1', 'BSN0004/IMG_0001:1'],
                   '2 つのフォルダの動画が 1 つの Season として照合される（%s）' % got)
@@ -594,7 +594,79 @@ def main():
             check('DateTimeCorrected' in head and dtc['IMG_0001'] == '2025-01-05T07:12:00Z' and dtc['IMG_0003'] == ''
                   and dtc['IMG_0005'] == '2025-01-05T08:00:00Z / 2025-01-05T08:00:30Z' and '2025-01-05T07:12:00Z' in shown,
                   '一覧に DateTimeCorrected の列が出る（%s）' % shown)
-            check(sy['nas_z'] in page.get_attribute('#thead .src >> nth=1', 'title'), 'NAS の見出しの補足に、この Season があったサーバーが出る')
+            check(sy['nas_z'] in page.get_attribute('#thead .src span >> nth=1', 'title'), 'NAS の見出しの補足に、この Season があったサーバーが出る')
+
+            # 15b. 列の値での絞り込み（Excel のフィルターと同じ使い方）
+            def menu_values():
+                return page.evaluate("[...document.querySelectorAll('#cmList label')].map(l => l.innerText.replace(/\\s+/g, ' ').trim())")
+
+            def real_rows():
+                return page.evaluate("TM.S.view.map(i => TM.S.rows[i]).filter(r => !TM.S.ctx.has(r.id)).map(r => r.stem)")
+
+            def pick_only(col, label):
+                page.click('#thead .colf[data-colf="%s"]' % col)
+                page.wait_for_selector('#colMenu:not([hidden])')
+                page.uncheck('#cmAll')
+                page.locator('#cmList label', has_text=label).first.locator('input').check()
+                page.click('#cmOk')
+                page.wait_for_selector('#colMenu', state='hidden')
+
+            n_all = page.evaluate("TM.S.nreal")
+            check(page.locator('#thead .colf').count() == page.locator('#thead .hrow > div').count() == 11,
+                  'どの列の見出しにも、絞り込みのボタンがある（%d 個）' % page.locator('#thead .colf').count())
+            page.click('#thead .colf[data-colf="sp"]')
+            page.wait_for_selector('#colMenu:not([hidden])')
+            vals = menu_values()
+            check(vals == ['（CSV に行なし） 3', 'NA 1', 'Add 1', 'Others 9'], '列の値と、それぞれの本数が出る（%s）' % vals)
+            check(page.is_checked('#cmAll') and '（すべて選択）' in page.inner_text('#colMenu'), 'はじめは、すべての値が選ばれている')
+            page.uncheck('#cmAll')
+            check(page.is_disabled('#cmOk'), '1 つも選んでいないときは、OK を押せない')
+            page.locator('#cmList label', has_text='Add').locator('input').check()
+            page.screenshot(path=os.path.join(out, '16d_column_filter.png'))
+            page.click('#cmOk')
+            page.wait_for_selector('#colMenu', state='hidden')
+            check(real_rows() == ['IMG_0009'] and 'on' in page.get_attribute('#thead .colf[data-colf="sp"]', 'class'),
+                  '選んだ値の行だけが出て、絞り込んでいる列のボタンの色が変わる（%s）' % real_rows())
+            check(page.is_visible('#colClear') and 'Species' in page.inner_text('#colClear'), '絞り込んでいる列の名前が、一覧の上に出る')
+            # ほかの列の一覧には、いま出ている行の値だけが出る（Excel と同じ）
+            page.click('#thead .colf[data-colf="st"]')
+            page.wait_for_selector('#colMenu:not([hidden])')
+            check(menu_values() == ['BSN0001 1'], 'ほかの列の値の一覧は、絞り込んだあとの行から作る（%s）' % menu_values())
+            page.click('#cmCancel')
+            page.click('#colClear')
+            page.wait_for_function("TM.S.nreal === %d" % n_all)
+            check(page.is_hidden('#colClear') and 'on' not in (page.get_attribute('#thead .colf[data-colf="sp"]', 'class') or ''), '解除すると、元の一覧に戻る')
+            # 2 つの列を組み合わせる: HDD にも NAS にもない動画（CSV にだけ行がある）
+            pick_only('src0', 'なし')
+            pick_only('src1', 'なし')
+            check(sorted(real_rows()) == ['IMG_0009', 'IMG_0010'], '2 つの列の絞り込みは、両方に当てはまる行になる（%s）' % real_rows())
+            page.click('#thead .colf[data-colf="src0"]')
+            page.wait_for_selector('#cmClear')
+            page.click('#cmClear')
+            page.wait_for_function("!TM.S.filt.cols.src0 && !!TM.S.filt.cols.src1")
+            check(page.evaluate("TM.S.nreal") == 4, '列ごとに解除できる（NAS にない 4 本）')
+            page.click('#colClear')
+            # 値の多い列は、検索してそのまま Enter で絞り込める
+            page.click('#thead .colf[data-colf="fn"]')
+            page.wait_for_selector('#colMenu:not([hidden])')
+            page.fill('#cmSearch', '0005')
+            check(menu_values() == ['IMG_0005 1'] and '検索に合う 1 個' in page.inner_text('#colMenu'), '値を検索できる（%s）' % menu_values())
+            page.keyboard.press('Enter')
+            page.wait_for_selector('#colMenu', state='hidden')
+            check(real_rows() == ['IMG_0005'], '検索に合う値だけで絞り込める')
+            page.click('#colClear')
+            # 日時は、日ごとにまとめて出す
+            page.click('#thead .colf[data-colf="dtc"]')
+            page.wait_for_selector('#colMenu:not([hidden])')
+            vals = menu_values()
+            check(any(v.startswith('2025-01-05') and v.endswith('2') for v in vals) and any(v.startswith('NA') for v in vals)
+                  and any(v.startswith('（空欄）') for v in vals) and '日ごとにまとめて' in page.inner_text('#colMenu'),
+                  'DateTimeCorrected は日ごとにまとめる（%s）' % vals)
+            page.keyboard.press('Escape')
+            check(page.is_hidden('#colMenu'), 'Esc で閉じる')
+            pick_only('dec', '未判断')
+            check(page.evaluate("TM.S.nreal") == n_all and not page.evaluate("!!TM.S.filt.cols.dec"),
+                  '出ている値をすべて選んだときは、絞り込みにしない')
             rowtext = page.evaluate("[...document.querySelectorAll('.row')].map(r => r.innerText.replace(/\\s+/g, ' '))")
             r9 = [x for x in rowtext if 'IMG_0009' in x]
             check(bool(r9) and 'Add' in r9[0] and 'FALSE' in r9[0], 'Species が Add の行と、DeleteFlag が出る（%s）' % r9)
@@ -610,8 +682,57 @@ def main():
             dec('keep', ['IMG_0002', 'IMG_0003', 'IMG_0004', 'IMG_0007', 'IMG_0009', ('BSN0002', 'IMG_0001')])
             dec('delete', ['IMG_0005', 'IMG_0006', 'IMG_0008', 'IMG_0010'])
             c.post('/api/field', {'season': test_sync.S, 'id': byname[(ST1, 'IMG_0007')], 'field': 'pick', 'value': 'hdd:IMG_0007.AVI'})
+            c.post('/api/field', {'season': test_sync.S, 'id': byname[(ST1, 'IMG_0003')], 'field': 'memo', 'value': '別のメモ'})
             page.reload()
             page.wait_for_selector('.row', timeout=10000)
+
+            # 15c. メモを、同じ Station の動画すべてに入れる
+            def open_row(stem):
+                v = page.evaluate("TM.S.view.findIndex(i => TM.S.rows[i].stem === '%s' && TM.S.data.stations[TM.S.rows[i].st] === 'BSN0001')" % stem)
+                page.evaluate("document.querySelector('#tbody').scrollTop = %d * 28" % max(0, v - 3))
+                page.wait_for_timeout(200)
+                page.click('.row[data-v="%d"] .fn' % v)
+                page.wait_for_function("TM.S.detail && TM.S.detail.stem === '%s'" % stem)
+
+            memos = lambda: page.evaluate("Object.fromEntries(TM.S.rows.map(r => [TM.S.data.stations[r.st] + '/' + r.stem, r.memo]))")   # noqa: E731
+            open_row('IMG_0002')
+            page.fill('#memo', 'カメラの時計がずれている')
+            check('BSN0001 の動画すべてに、このメモを入れる' in page.inner_text('#memoStation'), 'メモの下に、Station の動画すべてに入れるボタンがある')
+            page.click('#memoStation')
+            page.wait_for_selector('#memoGo')
+            mtext = page.inner_text('#modalBox')
+            check('BSN0001 の動画 13 本' in mtext and 'カメラの時計がずれている' in mtext and 'メモが空の 11 本に入れます' in mtext
+                  and '別のメモが入っている 1 本も、このメモに書き換える' in mtext and not page.is_checked('#memoOver'),
+                  '入れる前に、本数と、別のメモがある動画の扱いを確かめる（%s）' % mtext.replace('\n', ' ')[:160])
+            page.screenshot(path=os.path.join(out, '16e_memo_station.png'))
+            page.click('#memoGo')
+            page.wait_for_selector('#modal', state='hidden')
+            m = memos()
+            st, pl2 = c.get('/api/items?season=' + test_sync.S)
+            saved = {(pl2['stations'][a[1]], a[2]): a[6] for a in pl2['items']}
+            check(sum(1 for k, v in m.items() if k.startswith('BSN0001/') and v == 'カメラの時計がずれている') == 12
+                  and m['BSN0001/IMG_0003'] == '別のメモ' and m['BSN0002/IMG_0001'] == ''
+                  and saved[(ST1, 'IMG_0013')] == 'カメラの時計がずれている' and saved[(ST1, 'IMG_0003')] == '別のメモ'
+                  and saved[('BSN0002', 'IMG_0001')] == '',
+                  '同じ Station の動画すべてにメモが入り、別のメモとほかの Station は変わらない')
+            check(page.is_enabled('#btnUndo'), 'まとめて入れたメモは、元に戻せる')
+            page.click('#btnUndo')
+            page.wait_for_function("TM.S.rows.filter(r => r.memo === 'カメラの時計がずれている').length === 1")
+            st, pl2 = c.get('/api/items?season=' + test_sync.S)
+            check(sorted(a[6] for a in pl2['items'] if a[6]) == ['カメラの時計がずれている', '別のメモ'], '元に戻すと、入れる前のメモに戻る')
+            page.fill('#memo', '')
+            page.locator('#tbody').focus()
+            page.wait_for_timeout(700)
+            c.post('/api/field', {'season': test_sync.S, 'id': byname[(ST1, 'IMG_0003')], 'field': 'memo', 'value': ''})
+            page.reload()
+            page.wait_for_selector('.row', timeout=10000)
+
+            # 15d. CSV に足す行の DateTimeCorrected: はじめは「あとで入力する」（NA）
+            open_row('IMG_0004')
+            page.wait_for_selector('#addrow')
+            check('空欄の DateTimeCorrected には NA が入ります（あとで入力する設定）' in page.inner_text('#detail')
+                  and page.get_attribute('#addrow input[data-col="DateTimeCorrected"]', 'placeholder') == 'NA',
+                  '詳細欄に、足す行の DateTimeCorrected に入る値が出る')
             files_before = test_sync.tree_hashes(sy['hdd'], sy['nas_y'], sy['nas_z'])
             csv_before = open(sy['csv'], 'rb').read()
             check(page.inner_text('#btnExport') == '書き出しと実行', '上のボタンは「書き出しと実行」')
@@ -630,6 +751,24 @@ def main():
             check('HDD から 2 本' in page.inner_text('#syMoveN') and 'NAS から 4 本' in page.inner_text('#syMoveN') and backup in box,
                   '退避先へ移す本数と、退避先の場所が出る')
             check('まだ判断していない動画の行も足す' in box and not page.is_checked('#syUndecided'), '未判断の動画の行は、選んだときだけ足す')
+            # 足す行の DateTimeCorrected の入れ方を選ぶ
+            check(page.is_checked('input[name="syDtc"][value="na"]') and 'NA を入れます' in page.inner_text('#syDtcHint')
+                  and page.locator('input[name="syDtc"]').count() == 3,
+                  '同期の欄で、足す行の DateTimeCorrected の入れ方を 3 通りから選べる（はじめは、あとで入力する）')
+            page.check('input[name="syDtc"][value="prev"]')
+            page.wait_for_function("document.querySelector('#syDtcHint').innerText.includes('補正あり')")
+            hint = page.inner_text('#syDtcHint')
+            check('判断済みの 2 本では、補正なし（DateTime と同じ）0 本、補正あり 2 本' in hint.replace('\n', '') and 'BSN0001 +1:00:00 が 2 本' in hint,
+                  '一つ前の動画の補正を選ぶと、補正の内訳が出る（%s）' % hint.replace('\n', ' '))
+            check(c.get('/api/state')[1]['config']['settings']['dtc_mode'] == 'prev', '選んだ入れ方は、設定に保存される')
+            from datetime import datetime as _dt, timedelta as _td
+            dt4 = test_sync.mtime_text(sy, ST1, 'IMG_0004.AVI')
+            want4 = (_dt.strptime(dt4, '%Y-%m-%dT%H:%M:%SZ') + _td(hours=1)).strftime('%Y-%m-%dT%H:%M:%SZ')
+            page.wait_for_function("document.querySelector('#detail').innerText.includes('一つ前の動画')")
+            check('一つ前の動画（IMG_0001）の補正（+1:00:00）を適用します' in page.inner_text('#detail')
+                  and page.get_attribute('#addrow input[data-col="DateTimeCorrected"]', 'placeholder') == want4,
+                  '詳細欄の値も、選んだ入れ方に変わる（%s）' % want4)
+            page.screenshot(path=os.path.join(out, '16f_sync_datetime_corrected.png'), full_page=True)
             check('HDD に Station のフォルダがない動画が 1 本（1 Station）あります' in box, 'Station のフォルダを新しく作るコピーは、前もって知らせる')
             page.click('#exSyncBox [data-ex="sync"]')
             page.wait_for_selector('#exSyncConfirm')
@@ -638,6 +777,8 @@ def main():
                   and '動画 6 本を、退避先' in ctext, '実行の前に、行う内容の確認が出る')
             check('HDD 列に「T01H03」、NAS 列に「Z」と書きます' in ctext and 'CSV のすべての行に列が増えます' in ctext,
                   '確認に、保存場所の列を作って書くことが出る')
+            check('足す行の DateTimeCorrected: 一つ前の動画の補正を適用する（補正あり 2 本、補正なし 0 本、決められず NA 0 本）' in ctext,
+                  '確認に、DateTimeCorrected の入れ方が出る')
             check(test_sync.tree_hashes(sy['hdd'], sy['nas_y'], sy['nas_z']) == files_before
                   and open(sy['csv'], 'rb').read() == csv_before and not os.path.exists(backup), '確認の段階では、まだ何も変わらない')
             page.screenshot(path=os.path.join(out, '17_sync_confirm.png'), full_page=True)
@@ -667,6 +808,9 @@ def main():
             flags = sorted(x.split(',')[3] for x in lines if x.startswith(test_sync.S) and x.split(',')[i_del] == 'TRUE')
             check(flags == ['IMG_0005.AVI', 'IMG_0005.AVI', 'IMG_0006.AVI', 'IMG_0008.AVI'],
                   'CSV の DeleteFlag が TRUE になり、行は消えない（%s）' % flags)
+            new4 = [x.split(',') for x in lines if ',IMG_0004.AVI,' in x]
+            check(len(new4) == 1 and new4[0][4:6] == [dt4, want4] and '足した行の DateTimeCorrected: 一つ前の動画の補正を足した 2 行' in outt,
+                  '足した行の DateTimeCorrected に、一つ前の動画の補正を足した日時が入る（%s）' % (new4[0][4:6] if new4 else None))
             lost = [x for x in lines if ',IMG_0010.AVI,' in x]
             check(len(lost) == 1 and lost[0].split(',')[i_del] == 'FALSE' and lost[0].endswith(',NA,NA'),
                   '失われた動画（削除すると判断）の行は残り、DeleteFlag は FALSE のまま（%s）' % lost)

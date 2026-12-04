@@ -856,13 +856,13 @@ def test_datetime_from_file_time(tmp_path):
     assert b'\r' not in raw                                   # 改行は LF のまま
     lines = raw.decode('cp932').split('\n')
     assert lines[0] == REAL_HEADER
-    assert 'N180812,N180812,BSN1053,IMG_0031.AVI,%s,,,,%s' % (want31, REAL_DEFAULT_TAIL) in lines
+    assert 'N180812,N180812,BSN1053,IMG_0031.AVI,%s,NA,,,%s' % (want31, REAL_DEFAULT_TAIL) in lines
     assert lines[1:31] == open(t['csv'], encoding='cp932', newline='').read().split('\n')[1:31]
     # 手で入れた DateTime は上書きしない
     tm_core.set_field(store, S, i32, 'csv_fields', {'DateTime': '2018-06-11T09:00:00Z', 'Species': 'Deer'})
     res = tm_core.export_csv(store, S, {}, tm_core.Job('x', S))
     text = open(res['path'], encoding='cp932', newline='').read()
-    assert ('N180812,N180812,BSN1053,IMG_0032.AVI,2018-06-11T09:00:00Z,,,,%s'
+    assert ('N180812,N180812,BSN1053,IMG_0032.AVI,2018-06-11T09:00:00Z,NA,,,%s'
             % REAL_DEFAULT_TAIL.replace(',Add', ',Deer')) in text.split('\n')
     assert res['added_mtime'] == 1
 
@@ -987,8 +987,8 @@ def test_added_row_defaults(tmp_path):
     # 行ごとの入力は既定値より優先する。入力のない列は既定値のまま
     tm_core.set_field(store, S, i32, 'csv_fields', {'species': 'Boar', 'Remarks': 'tail', 'DateTimeIsOk': 'TRUE'})
     lines = _export_lines(store, S)
-    assert 'N180812,N180812,BSN1053,IMG_0031.AVI,NA,,,,%s' % REAL_DEFAULT_TAIL in lines
-    assert 'N180812,N180812,BSN1053,IMG_0032.AVI,NA,,TRUE,,FALSE,TRUE,FALSE,tail,0,TRUE,FALSE,FALSE,999.9,999.9,Boar' in lines
+    assert 'N180812,N180812,BSN1053,IMG_0031.AVI,NA,NA,,,%s' % REAL_DEFAULT_TAIL in lines
+    assert 'N180812,N180812,BSN1053,IMG_0032.AVI,NA,NA,TRUE,,FALSE,TRUE,FALSE,tail,0,TRUE,FALSE,FALSE,999.9,999.9,Boar' in lines
     assert lines[1:31] == open(t['csv'], encoding='cp932', newline='').read().split('\n')[1:31]   # 既存の行はそのまま
     # 設定で変えた既定値。見出しとの照合は大文字小文字を区別しない。
     # Season、Station、File、DateTime への指定と、CSV にない列は無視する
@@ -1002,16 +1002,16 @@ def test_added_row_defaults(tmp_path):
     assert tm_core.csv_change_counts(store, S)['add_defaults'] == [
         ['Season_sub_folder', 'sub_N180812'], ['Star', 'TRUE'], ['StartTime', '1.5'], ['Species', 'New']]
     lines = _export_lines(store, S)
-    assert 'N180812,sub_N180812,BSN1053,IMG_0031.AVI,NA,,,,,,TRUE,,,,,,1.5,,New' in lines
+    assert 'N180812,sub_N180812,BSN1053,IMG_0031.AVI,NA,NA,,,,,TRUE,,,,,,1.5,,New' in lines
     # 既定値をすべて外すと、ほかの列は空欄
     cfg['settings']['add_defaults'] = {}
     assert store.save(cfg)['settings']['add_defaults'] == {}
     assert tm_core.load_payload(store, S)['csv']['defaults'] == {}
-    assert 'N180812,,BSN1053,IMG_0031.AVI,NA,,,,,,,,,,,,,,' in _export_lines(store, S)
+    assert 'N180812,,BSN1053,IMG_0031.AVI,NA,NA,,,,,,,,,,,,,' in _export_lines(store, S)
     # 設定に項目がない（以前の版の設定）ときは、組み込みの既定値
     del cfg['settings']['add_defaults']
     assert store.save(cfg)['settings']['add_defaults'] == tm_core.ADD_ROW_DEFAULTS
-    assert 'N180812,N180812,BSN1053,IMG_0031.AVI,NA,,,,%s' % REAL_DEFAULT_TAIL in _export_lines(store, S)
+    assert 'N180812,N180812,BSN1053,IMG_0031.AVI,NA,NA,,,%s' % REAL_DEFAULT_TAIL in _export_lines(store, S)
 
 
 def test_add_defaults_setting_is_cleaned():

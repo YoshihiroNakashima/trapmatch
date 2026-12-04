@@ -56,6 +56,7 @@
   <section id="center">
     <div id="toolbar">
       <span id="viewCount"></span>
+      <button id="colClear" class="link" hidden></button>
       <div class="spacer"></div>
       <span class="muted" id="bulkLabel">表示中の動画にまとめて:</span>
       <button data-bulk="k">残す</button>
@@ -97,6 +98,19 @@
 <footer id="status"></footer>
 
 <div id="modal" hidden><div id="modalBox" role="dialog" aria-modal="true"></div></div>
+<div id="colMenu" role="dialog" aria-label="列の値で絞り込む" hidden>
+  <div class="cm-title" id="cmTitle"></div>
+  <p class="hint" id="cmHint" hidden></p>
+  <input id="cmSearch" type="search" placeholder="値を検索" spellcheck="false">
+  <label class="cm-all"><input type="checkbox" id="cmAll"><span id="cmAllText">（すべて選択）</span></label>
+  <div id="cmList"></div>
+  <p class="hint" id="cmMore" hidden></p>
+  <div class="cm-foot">
+    <button class="primary" id="cmOk">OK</button>
+    <button id="cmCancel">キャンセル</button>
+    <button class="link" id="cmClear" hidden>この列の絞り込みを解除</button>
+  </div>
+</div>
 <div id="toast" hidden></div>
 
 <script src="/static/app.js"></script>

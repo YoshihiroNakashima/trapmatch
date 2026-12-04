@@ -236,6 +236,39 @@ def test_decide_field_and_exports(server):
     assert job['state'] == 'done' and job['result']['sampled'] == 15
 
 
+def test_memo_for_the_whole_station(server):
+    """メモを、同じ Station の動画すべてに入れる。別のメモがある動画は、指定したときだけ書き換える。"""
+    c, tree = server
+    S = fixture.SEASON
+    items, p = ids(c)
+    before = {k: a[6] for k, a in items.items()}
+    assert before[('BSN0001', 'IMG_0008')] == 'メモ'                 # 前の試験で入れたメモ
+    src = items[('BSN0001', 'IMG_0001')][0]
+    n_st = sum(1 for k in items if k[0] == 'BSN0001')
+    st, r = c.post('/api/memo', {'season': S, 'id': src, 'memo': '時計がずれている'})
+    assert st == 200 and (r['station'], r['total'], r['kept'], len(r['changed'])) == ('BSN0001', n_st, 1, n_st - 1)
+    now = {k: a[6] for k, a in ids(c)[0].items()}
+    assert all(v == ('メモ' if k == ('BSN0001', 'IMG_0008') else '時計がずれている') for k, v in now.items() if k[0] == 'BSN0001')
+    assert all(v == before[k] for k, v in now.items() if k[0] != 'BSN0001')
+    st, r2 = c.post('/api/memo', {'season': S, 'id': src, 'memo': '時計がずれている', 'overwrite': True})
+    assert [x[1] for x in r2['changed']] == ['メモ'] and r2['kept'] == 0
+    # 元に戻す（変える前のメモの組を送る）
+    st, u = c.post('/api/memo', {'season': S, 'pairs': r2['changed'] + r['changed']})
+    assert u == {'ok': True, 'count': n_st}
+    assert {k: a[6] for k, a in ids(c)[0].items()} == before
+    st, r = c.post('/api/memo', {'season': S, 'id': 99999999, 'memo': 'x'})
+    assert st == 404
+    # 足す行の DateTimeCorrected の入れ方は、設定として保存される
+    st, state = c.get('/api/state')
+    conf = state['config']
+    assert conf['settings']['dtc_mode'] == 'na'
+    conf['settings']['dtc_mode'] = 'prev'
+    st, r = c.post('/api/config', conf)
+    assert st == 200 and r['config']['settings']['dtc_mode'] == 'prev'
+    conf['settings']['dtc_mode'] = 'na'
+    assert c.post('/api/config', conf)[0] == 200
+
+
 def test_guards(server):
     c, tree = server
     r, raw = c.request('GET', '/api/state', headers={'Host': 'evil.example:80'})

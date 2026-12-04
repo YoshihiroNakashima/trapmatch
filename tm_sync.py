@@ -408,6 +408,8 @@ def csv_counts(store, season, undecided_rows=False, mark=True):
         out['exists'] = os.path.isfile(csv_meta['path'])
         out['mark_text'] = cfg['settings'].get('mark_text', '')
         out['mark_col'] = csv_meta['header'][i_mark] if i_mark >= 0 else ''
+        # 足す行の DateTimeCorrected: いまの入れ方と、「一つ前の動画の補正を適用」にしたときの内訳
+        out['dtc'] = tm_core.dtc_preview(con, meta, cfg['settings'])
         return out
     finally:
         con.close()

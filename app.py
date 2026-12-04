@@ -526,6 +526,23 @@ def p_field(h, q):
     h.send_json({'ok': True})
 
 
+def p_memo(h, q):
+    """メモをまとめて入れる。同じ Station の動画すべてに入れるか、(番号, メモ) の組で元に戻す。"""
+    body = h.read_json()
+    season = (body.get('season') or '').strip()
+    _not_while_scanning(season)
+    if 'pairs' in body:
+        n = tm_core.set_memos(APP.store, season, [(int(i), str(m or '')) for i, m in body['pairs']])
+        h.send_json({'ok': True, 'count': n})
+        return
+    try:
+        r = tm_core.set_memo_station(APP.store, season, int(body.get('id', 0)), str(body.get('memo') or ''),
+                                     overwrite=body.get('overwrite') is True)
+    except KeyError as e:
+        raise HttpError(404, e.args[0])
+    h.send_json(r)
+
+
 def p_open(h, q):
     body = h.read_json()
     try:
@@ -630,7 +647,7 @@ GET_ROUTES = {
 POST_ROUTES = {
     '/api/config': p_config, '/api/scan': p_scan, '/api/decide': p_decide, '/api/field': p_field,
     '/api/open': p_open, '/api/openpath': p_openpath, '/api/export': p_export, '/api/quit': p_quit,
-    '/api/cancel': p_cancel,
+    '/api/cancel': p_cancel, '/api/memo': p_memo,
 }
 
 

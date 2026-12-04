@@ -396,8 +396,8 @@ def test_sync_makes_the_three_places_agree(env, monkeypatch):
     j0 = [x for x in lines0 if ',IMG_0010.AVI,' in x]
     assert len(j0) == 1 and j0[0] in lines and j0[0].split(',')[i_del] == 'FALSE'
     assert lines[-3:] == [
-        '%s,%s,%s,IMG_0004.AVI,%s,,,,%s' % (S, S, ST, mtime_text(t, ST, 'IMG_0004.AVI'), REAL_DEFAULT_TAIL),
-        '%s,%s,%s,IMG_0006.AVI,%s,,,,%s' % (S, S, ST, mtime_text(t, ST, 'IMG_0006.AVI'),
+        '%s,%s,%s,IMG_0004.AVI,%s,NA,,,%s' % (S, S, ST, mtime_text(t, ST, 'IMG_0004.AVI'), REAL_DEFAULT_TAIL),
+        '%s,%s,%s,IMG_0006.AVI,%s,NA,,,%s' % (S, S, ST, mtime_text(t, ST, 'IMG_0006.AVI'),
                                             REAL_DEFAULT_TAIL.replace('FALSE', 'TRUE', 1)),
         '']
     assert [x for x in lines if x.startswith('N250103,')] == [x for x in lines0 if x.startswith('N250103,')]
