@@ -19,7 +19,7 @@ from datetime import datetime, timedelta
 import tm_csv
 import tm_media
 
-VERSION = '0.7.0'
+VERSION = '0.8.0'
 
 # 状態のビット
 F_MISSING = 1    # 欠け（一部の保存場所にしかない）
@@ -127,10 +127,11 @@ DEFAULT_SETTINGS = {
     #   'embedded_mtime': 埋め込まれた撮影日時、なければファイルの更新日時（既定。NA にはしない）
     'dt_source': 'embedded_mtime',
     # CSV に足す行の DateTimeCorrected（カメラの時計のずれを直した日時）の入れ方
-    #   'same': 動画の日時のまま（DateTime と同じ値）
+    #   'same': 動画の日時のまま（DateTime と同じ値。既定。動画の日時は、Season を開いたときに自動で読む）
     #   'prev': 同じ Station で一つ前の動画の補正（DateTimeCorrected と DateTime の差）を適用する
-    #   'na':   あとで入力する（NA を入れる。既定）
-    'dtc_mode': 'na',
+    #   'na':   あとで入力する（NA を入れる）
+    # Station ごとに選んだ入れ方があれば、そちらを使う。ここは、選んでいない Station に使う入れ方
+    'dtc_mode': 'same',
     'add_defaults': dict(ADD_ROW_DEFAULTS),   # CSV に足す行の、列ごとの既定値
     # CSV にしかない動画（どの保存場所にも動画がない）を「残す」と判断した行に付ける印。
     # mark_cols の列名を順に CSV の見出しと照らし、最初に見つかった列に書く。mark_text が空なら付けない。
@@ -313,7 +314,9 @@ def format_dt(dt, fmt):
 
 # ---------------------------------------------------------------- 設定と保存先
 
-CFG_VERSION = 5     # 設定の形の版（0.5.0 で、保存場所が場所を複数持てるようになった）
+# 設定の形の版。5: 0.5.0 で、保存場所が場所を複数持てるようになった。
+# 6: 0.8.0 で、足す行の DateTimeCorrected の既定を「動画の日時のまま」にした
+CFG_VERSION = 6
 
 
 def int_or(v, default):
@@ -462,6 +465,10 @@ class Store(object):
             o['dt_source'] = st['dt_source']
         if st.get('dtc_mode') in DTC_MODES:
             o['dtc_mode'] = st['dtc_mode']
+        if int_or(st.get('cfg_version'), 0) == 5 and st.get('dtc_mode') == 'na':
+            # 0.6.0、0.7.0 で保存した設定は、既定が「あとで入力する」だった。0.8.0 からは、動画の日時を自動で読んで
+            # 入れるのを既定にしたので、一度だけ「動画の日時のまま」に直す（0.8.0 で選び直した値は、そのまま使う）
+            o['dtc_mode'] = 'same'
         # 設定に項目がなければ（以前の版の設定など）組み込みの既定値を使う。空の指定は「既定値なし」。
         # season_prefix の項目がない設定は、0.2.0 以前に保存されたもの
         o['add_defaults'] = clean_add_defaults(st['add_defaults'], migrate='season_prefix' not in st) \
@@ -1090,6 +1097,12 @@ def run_scan(store, season, job, csv_only=False):
             if dt and len(dt_samples) < 400:
                 dt_samples.append(dt)
         info['files'][s['id']] = n_rows
+        # この Season の行に日時が 1 つもないとき（Season がまだ CSV にないなど）は、CSV のほかの行の書式に合わせる
+        has_value = lambda xs: any(x.strip() and x.strip().upper() != 'NA' for x in xs)      # noqa: E731
+        if not has_value(dt_samples):
+            dt_samples = list(data.get('dt_other') or [])
+        if not has_value(dtc_samples):
+            dtc_samples = list(data.get('dtc_other') or [])
         csv_meta = {
             'path': s['path'], 'size': st.st_size, 'mtime': int(st.st_mtime),
             'encoding': data['encoding'], 'eol': data['eol'], 'delimiter': data['delimiter'],
@@ -1354,7 +1367,7 @@ def load_payload(store, season):
                  'has_dtc': any(h.strip().casefold() == 'datetimecorrected' for h in csv_meta['header']),
                  # 足す行の DateTimeCorrected の入れ方: Station ごとに選んだもの（Station の小文字 -> 入れ方）と、既定
                  'dtc_modes': {k: v for k, v in (meta.get('dtc_modes') or {}).items() if v in DTC_MODES},
-                 'dtc_default': cfg['settings'].get('dtc_mode', 'na'),
+                 'dtc_default': station_dtc_mode({}, cfg['settings'], '')[0],
                  'fixed_cols': [csv_meta['i_season'], csv_meta['i_station'], csv_meta['i_file']],
                  # CSV に足す行の既定値（列番号 -> 値）。動画ごとに違う値は、動画の詳細のほうで返す
                  'defaults': {str(i): v for i, v in add_row_defaults(csv_meta, cfg['settings'], meta['season']).items()},
@@ -1752,8 +1765,8 @@ def station_dtc_mode(meta, settings, station):
     m = (meta.get('dtc_modes') or {}).get(station.casefold())
     if m in DTC_MODES:
         return m, True
-    d = settings.get('dtc_mode', 'na')
-    return (d if d in DTC_MODES else 'na'), False
+    d = settings.get('dtc_mode', 'same')
+    return (d if d in DTC_MODES else 'same'), False
 
 
 def fill_dtc(it, dt_text, csv_meta, mode, refs):
@@ -1852,28 +1865,123 @@ def dtc_preview(con, meta, settings, decisions=('keep', 'delete')):
     return out
 
 
-def dtc_plan(con, meta, cfg, station=None, budget=0.0):
+_READ_FAILED = {}       # {(作業状態の保存先, Season): 日時を読めなかった動画の番号の集合}
+_READ_LOCK = threading.Lock()
+
+
+def read_failed(store, season, fresh=False):
+    """日時を読めなかった動画の番号の集合。読み取りを続けるあいだ、同じ動画を繰り返し試さないために覚えておく。
+
+    fresh が真なら空にする（Season を開き直したときや、入れ方を選び直したときは、もう一度試す）。
+    """
+    key = (store.data_dir, season.casefold())
+    with _READ_LOCK:
+        if fresh or key not in _READ_FAILED:
+            _READ_FAILED[key] = set()
+        return _READ_FAILED[key]
+
+
+def _typed_dt(csv_fields, cols, i_col):
+    """行ごとに入力してある、列 i_col（DateTime か DateTimeCorrected）の値（なければ ''）。"""
+    if i_col < 0:
+        return ''
+    for k, v in (csv_fields or {}).items():
+        if v and cols.get(k.strip().casefold()) == i_col:
+            return v
+    return ''
+
+
+def dtc_read(con, meta, cfg, station=None, budget=4.0, failed=None, first=None):
+    """足す行の日時を決めるのに要る動画の日時（埋め込みの撮影日時）を、budget 秒のあいだ読む。
+
+    対象は、動画があって CSV に行がなく、入れ方が「あとで入力する」でない Station の、まだ読んでいない動画。
+    戻り値: (今回読めた動画の番号, まだ読んでいない本数, 読めなかった本数)
+    読んだ結果は 1 本ごとに保存する（読み取りのあいだ、判断の保存などを待たせないため）。同期のときにもう一度読むことはない。
+    failed は、読めなかった動画の番号の集合。そこにある動画は試さず、読めなかった動画は足す。
+    station を渡すと、その Station だけを読む。first に Station を渡すと、その Station の動画を先に読む。
+    """
+    csv_meta = meta.get('csv')
+    if not csv_meta or col_index(csv_meta, 'datetimecorrected') < 0 or csv_meta.get('i_dt', -1) < 0:
+        return [], 0, 0
+    if failed is None:
+        failed = set()
+    settings = cfg['settings']
+    sql, args = "SELECT id, station, csv_fields FROM items WHERE csv = '' AND dt_emb IS NULL", []
+    if station is not None:
+        sql += ' AND station = ? COLLATE NOCASE'
+        args.append(station)
+    if first:
+        sql += ' ORDER BY (station = ? COLLATE NOCASE) DESC, ord'
+        args.append(first)
+    else:
+        sql += ' ORDER BY ord'
+    cols = {h.strip().casefold(): i for i, h in reversed(list(enumerate(csv_meta['header'])))}
+    i_dt = csv_meta['i_dt']
+    modes = {}
+    todo = []
+    for item_id, st, cf in con.execute(sql, args).fetchall():
+        if st not in modes:
+            modes[st] = station_dtc_mode(meta, settings, st)[0]
+        if modes[st] != 'na' and not (cf and _typed_dt(json.loads(cf), cols, i_dt)):
+            todo.append(item_id)
+    read = []
+    pending = unreadable = 0
+    offline = None
+    t_end = time.time() + budget
+    for item_id in todo:
+        if item_id in failed:
+            unreadable += 1
+            continue
+        if not budget or time.time() >= t_end:
+            pending += 1
+            continue
+        if offline is None:
+            offline = offline_roots(meta['sources'])
+        it = ensure_embedded(con, meta, _row_dict(con, item_id), offline)
+        if it.get('dt_unreadable'):
+            failed.add(item_id)
+            unreadable += 1
+        else:
+            con.commit()
+            read.append(item_id)
+    return read, pending, unreadable
+
+
+def dtc_plan(con, meta, cfg, station=None, budget=0.0, failed=None, only=None):
     """これから CSV に行を足す動画（動画があって CSV に行がない）の、DateTimeCorrected に入る値を求める。
 
     戻り値: ({動画の番号: [値, 区分]}, まだ動画を読んでいない本数, 動画を読めなかった本数)
     区分: 1 = 入る値が決まっている、3 = 動画の日時をまだ読んでいないので未定
+    DateTimeCorrected を行ごとに入力してある動画は、その値になる（同期でも、その値を書く）。
     「あとで入力する」の Station は、動画を読まずに NA と決まる。ほかの入れ方では、足す行の DateTime が要るので、
-    埋め込みの撮影日時を読んだことのない動画は未定になる。budget（秒）を渡すと、そのあいだ未読の動画を読む
-    （読んだ結果は覚えておくので、同期のときにもう一度読むことはない）。station を渡すと、その Station だけを調べる。
+    埋め込みの撮影日時を読んだことのない動画は未定になる。budget（秒）を渡すと、先にそのあいだ未読の動画を読む
+    （dtc_read）。station を渡すと、その Station だけを調べる。only に動画の番号を渡すと、その動画だけを調べる。
+    failed（読めなかった動画の番号の集合）にある未定の動画は、「読めなかった」に数える。
     """
     csv_meta = meta.get('csv')
     if not csv_meta or col_index(csv_meta, 'datetimecorrected') < 0:
         return {}, 0, 0
+    if budget:
+        if failed is None:
+            failed = set()
+        dtc_read(con, meta, cfg, station, budget, failed)
     settings = cfg['settings']
     used = meta['sources']
-    sql, args = "SELECT id, station FROM items WHERE csv = ''", ()
-    if station is not None:
-        sql, args = sql + ' AND station = ? COLLATE NOCASE', (station,)
-    cand = con.execute(sql + ' ORDER BY ord', args).fetchall()
+    sql = "SELECT id, station, files, csv_fields, dt_emb, dt_kind, ord FROM items WHERE csv = ''"
+    if only is not None:
+        only = [int(x) for x in only]
+        cand = []
+        for k in range(0, len(only), 500):
+            part = only[k:k + 500]
+            cand += con.execute(sql + ' AND id IN (%s)' % ','.join('?' * len(part)), part).fetchall()
+    elif station is not None:
+        cand = con.execute(sql + ' AND station = ? COLLATE NOCASE ORDER BY ord', (station,)).fetchall()
+    else:
+        cand = con.execute(sql + ' ORDER BY ord').fetchall()
     modes = {}
-    for _i, st in cand:
-        if st not in modes:
-            modes[st] = station_dtc_mode(meta, settings, st)[0]
+    for r in cand:
+        if r[1] not in modes:
+            modes[r[1]] = station_dtc_mode(meta, settings, r[1])[0]
     prev_st = [st for st, m in modes.items() if m == 'prev']
     refs = {}
     if len(prev_st) > 12:
@@ -1882,41 +1990,38 @@ def dtc_plan(con, meta, cfg, station=None, budget=0.0):
         for st in prev_st:
             refs.update(dtc_refs(con, meta, st))
     out = {}
-    pending = unreadable = n_read = 0
-    prof = minute_only = offline = None
+    pending = unreadable = 0
+    minute_only = None
     cols = {h.strip().casefold(): i for i, h in reversed(list(enumerate(csv_meta['header'])))}
     i_dt = csv_meta['i_dt']
-    t_end = time.time() + budget
-    for item_id, st in cand:
+    i_dtc = col_index(csv_meta, 'datetimecorrected')
+    for item_id, st, files, cf, dt_emb, dt_kind, ord_ in cand:
         mode = modes[st]
+        cf = json.loads(cf) if cf else None
+        typed_dtc = _typed_dt(cf, cols, i_dtc)
+        if typed_dtc:
+            out[item_id] = [typed_dtc, 1]
+            continue
         if mode == 'na':
             out[item_id] = ['NA', 1]
             continue
-        it = _row_dict(con, item_id)
-        if prof is None:
-            prof = dt_profile(con, meta) or {}
-            minute_only = bool(prof.get('minute_only'))
-        typed = [v for k, v in (it['csv_fields'] or {}).items() if cols.get(k.strip().casefold()) == i_dt and v]
-        if not typed and i_dt >= 0 and it['dt_emb'] is None:
-            if not budget or time.time() >= t_end:
-                pending += 1
-                out[item_id] = ['', 3]
-                continue
-            if offline is None:
-                offline = offline_roots(used)
-            ensure_embedded(con, meta, it, offline)
-            n_read += 1
-            if n_read % 20 == 0:
-                con.commit()
-            if it.get('dt_unreadable'):
+        typed = _typed_dt(cf, cols, i_dt)
+        if not typed and i_dt >= 0 and dt_emb is None:
+            if failed and item_id in failed:
                 unreadable += 1
-                out[item_id] = ['', 3]
-                continue
-        text = typed[0] if typed else (fill_datetime(it, used, settings, csv_meta['dtfmt'], minute_only)[0]
-                                       if i_dt >= 0 else '')
+            else:
+                pending += 1
+            out[item_id] = ['', 3]
+            continue
+        text = typed
+        # ファイルの一覧は、埋め込みの撮影日時がなくて更新日時を使うときだけ要る
+        it = {'id': item_id, 'station': st, 'ord': ord_, 'dt_emb': dt_emb, 'dt_kind': dt_kind,
+              'files': json.loads(files) if (not dt_emb or dt_emb == 'NA') else {}}
+        if not typed and i_dt >= 0:
+            if minute_only is None:
+                minute_only = bool((dt_profile(con, meta) or {}).get('minute_only'))
+            text = fill_datetime(it, used, settings, csv_meta['dtfmt'], minute_only)[0]
         out[item_id] = [fill_dtc(it, text, csv_meta, mode, refs)[0], 1]
-    if n_read:
-        con.commit()
     return out, pending, unreadable
 
 
@@ -1963,7 +2068,9 @@ def set_station_dtc(store, season, item_id, mode=None, budget=4.0):
             set_meta(con, dtc_modes=modes)
             con.commit()
             meta['dtc_modes'] = modes
-        values, pending, unreadable = dtc_plan(con, meta, cfg, station, budget)
+        # 入れ方を選び直したときは、前に読めなかった動画ももう一度試す
+        failed = read_failed(store, season, fresh=mode is not None)
+        values, pending, unreadable = dtc_plan(con, meta, cfg, station, budget, failed)
         info = dtc_station_info(con, meta, cfg, station)
         con.commit()
     finally:
@@ -1980,7 +2087,26 @@ def dtc_plan_all(store, season):
         con.commit()
     finally:
         con.close()
-    return {'values': values, 'pending': pending, 'default': cfg['settings'].get('dtc_mode', 'na')}
+    return {'values': values, 'pending': pending, 'default': station_dtc_mode({}, cfg['settings'], '')[0]}
+
+
+def dtc_read_all(store, season, budget=4.0, fresh=False, first=None):
+    """Season 全体で、足す行の日時を決めるのに要る動画の日時を読み進める（Season を開いたときに、画面が裏で繰り返し呼ぶ）。
+
+    今回読めた動画に入る値（{動画の番号: [値, 区分]}）、まだ読んでいない本数、読めなかった本数を返す。
+    fresh は、読み取りの始めに真にする（前に読めなかった動画を、もう一度試す）。first は先に読む Station。
+    """
+    cfg = store.config()
+    con = store.connect(season)
+    try:
+        meta = get_meta(con)
+        failed = read_failed(store, season, fresh)
+        read, pending, unreadable = dtc_read(con, meta, cfg, None, budget, failed, first)
+        values = dtc_plan(con, meta, cfg, only=read)[0] if read else {}
+        con.commit()
+    finally:
+        con.close()
+    return {'values': values, 'pending': pending, 'unreadable': unreadable}
 
 
 def item_detail(store, season, item_id):
@@ -2000,6 +2126,9 @@ def item_detail(store, season, item_id):
         refs = dtc_refs(con, meta, it['station']) if need_dtc and dtc_mode == 'prev' else {}
         # Station ごとの日時の補正（入れ方を選ぶ欄に出す）
         dtc_station = dtc_station_info(con, meta, cfg, it['station']) if has_dtc else None
+        # 一覧の DateTimeCorrected に出す値（[値, 区分]）。この動画の日時をここで読んだときや、行ごとの入力を変えたあとに、
+        # 一覧の行を同じ値にそろえるために返す。足す行でなければ None
+        dtc_row = dtc_plan(con, meta, cfg, only=[it['id']])[0].get(it['id']) if need_dtc else None
     finally:
         con.close()
     used = meta['sources']
@@ -2054,6 +2183,7 @@ def item_detail(store, season, item_id):
                  'dt_source': cfg['settings'].get('dt_source', 'embedded')},
         # CSV に行を足すときに DateTimeCorrected に入る値と、その由来（列がないか、行があるときは None）
         'fill_dtc': fdtc,
+        'dtc_row': dtc_row,
         'dtc_station': dtc_station,
         'ref': {'src': ref[0]['id'], 'name': ref[1][0]} if ref else None,
         'header': csv_meta['header'] if csv_meta else [],
@@ -2103,12 +2233,17 @@ def set_field(store, season, item_id, field, value):
             value = ''
     else:
         value = str(value or '')[:2000]
+    dtc_row = None
     con = store.connect(season)
     try:
         con.execute('UPDATE items SET %s=? WHERE id=?' % field, (value, int(item_id)))
         con.commit()
+        if field == 'csv_fields':
+            # 行ごとの入力（DateTime、DateTimeCorrected）を変えると、一覧に出す「これから入る値」も変わる
+            dtc_row = dtc_plan(con, get_meta(con), store.config(), only=[int(item_id)])[0].get(int(item_id))
     finally:
         con.close()
+    return dtc_row
 
 
 def set_memo_station(store, season, item_id, memo, overwrite=False):

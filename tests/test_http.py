@@ -261,12 +261,17 @@ def test_memo_for_the_whole_station(server):
     # 足す行の DateTimeCorrected の入れ方は、設定として保存される
     st, state = c.get('/api/state')
     conf = state['config']
-    assert conf['settings']['dtc_mode'] == 'na'
+    assert conf['settings']['dtc_mode'] == 'same'                # 既定は「動画の日時のまま」
     conf['settings']['dtc_mode'] = 'prev'
     st, r = c.post('/api/config', conf)
     assert st == 200 and r['config']['settings']['dtc_mode'] == 'prev'
-    conf['settings']['dtc_mode'] = 'na'
+    conf['settings']['dtc_mode'] = 'same'
     assert c.post('/api/config', conf)[0] == 200
+    # Season 全体で動画の日時を読み進める要求（DateTimeCorrected 列のない CSV では、読むものがない）
+    st, r = c.post('/api/dtc', {'season': S, 'all': True, 'read': True, 'fresh': True, 'first': 'BSN0001'})
+    assert st == 200 and r == {'values': {}, 'pending': 0, 'unreadable': 0}
+    st, r = c.post('/api/dtc', {'season': S, 'all': True})
+    assert st == 200 and r == {'values': {}, 'pending': 0, 'default': 'same'}
 
 
 def test_guards(server):

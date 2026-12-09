@@ -521,9 +521,10 @@ def p_field(h, q):
     body = h.read_json()
     season = (body.get('season') or '').strip()
     _not_while_scanning(season)
-    tm_core.set_field(APP.store, season, int(body.get('id', 0)),
-                      str(body.get('field') or ''), body.get('value'))
-    h.send_json({'ok': True})
+    dtc_row = tm_core.set_field(APP.store, season, int(body.get('id', 0)),
+                                str(body.get('field') or ''), body.get('value'))
+    # dtc_row: 行ごとの入力を変えたあとの、一覧の DateTimeCorrected に出す値（[値, 区分]）。足す行でなければ None
+    h.send_json({'ok': True, 'dtc_row': dtc_row})
 
 
 def p_memo(h, q):
@@ -548,12 +549,20 @@ def p_dtc(h, q):
 
     mode があれば、その動画の Station の入れ方を変える（'' なら選択を外す）。mode がなければ、まだ読んでいない
     動画の日時を読み進める。all が真なら、すべての Station について、これから入る値を返す（動画は読まない）。
+    all と read が真なら、Season 全体でまだ読んでいない動画の日時を読み進め、今回読めた動画の値を返す
+    （Season を開いたときに、画面が裏で繰り返し呼ぶ。fresh は読み取りの始め、first は先に読む Station）。
     """
     body = h.read_json()
     season = (body.get('season') or '').strip()
     _not_while_scanning(season)
     if body.get('all') is True:
-        h.send_json(tm_core.dtc_plan_all(APP.store, season))
+        if body.get('read') is True:
+            first = body.get('first')
+            # 1 回の要求で読むのは 2 秒まで（読めた分を、こまめに一覧へ出すため）
+            h.send_json(tm_core.dtc_read_all(APP.store, season, budget=2.0, fresh=body.get('fresh') is True,
+                                             first=first if isinstance(first, str) and first else None))
+        else:
+            h.send_json(tm_core.dtc_plan_all(APP.store, season))
         return
     mode = body.get('mode')
     try:

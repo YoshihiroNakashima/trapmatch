@@ -216,13 +216,23 @@ def _read_season(path, season, enc, progress, match=None):
                 ', '.join(m.capitalize() for m in missing), ', '.join(header)))
         i_season, i_station, i_file = cols['season'], cols['station'], cols['file']
         i_dt = cols.get('datetime', -1)
+        i_dtc = cols.get('datetimecorrected', -1)
         need = max(i_season, i_station, i_file)
         rows = []
         nrec = 0
+        # CSV 全体の日時の書式を知るための見本（はじめの 20 レコードと、そのあと 5,000 レコードごと）。
+        # この Season の行がまだ 1 つもないときに、足す行の日時の書式を CSV のほかの行に合わせるために使う
+        dt_other, dtc_other = [], []
         for raw in it:
             nrec += 1
             if progress is not None and nrec % 20000 == 0:
                 progress(fb.tell(), size)
+            if (nrec <= 20 or nrec % 5000 == 0) and len(dt_other) < 400:
+                sample = parse_record(raw, delim)
+                if 0 <= i_dt < len(sample):
+                    dt_other.append(sample[i_dt])
+                if 0 <= i_dtc < len(sample):
+                    dtc_other.append(sample[i_dtc])
             if season_cf not in raw.casefold():
                 continue
             fields = parse_record(raw, delim)
@@ -235,6 +245,7 @@ def _read_season(path, season, enc, progress, match=None):
         'encoding': enc, 'eol': eol, 'delimiter': delim, 'header': header, 'quote_all': quote_all,
         'i_season': i_season, 'i_station': i_station, 'i_file': i_file, 'i_dt': i_dt,
         'rows': rows, 'records': nrec, 'malformed': stats.get('malformed', 0),
+        'dt_other': dt_other, 'dtc_other': dtc_other,
     }
 
 

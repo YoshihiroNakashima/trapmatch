@@ -191,14 +191,20 @@ def main():
             check(page.evaluate("TM.S.rows.filter(r => r.dec).length") == 0 and
                   not [a for a in c.get('/api/items?season=N260101')[1]['items'] if a[5]], '前後の動画には、キーでも判断が付かない')
             page.screenshot(path=os.path.join(out, '03b_context_locked.png'))
-            # まとめての判断は、前後の動画を除いた本数になる
+            # まとめての判断は、前後の動画を除いた本数になる。1 つの Station の動画に付けるときは、確認を出さない
             n_st = page.evaluate('TM.S.nreal')
+            one = page.evaluate("new Set(TM.S.view.map(i => TM.S.rows[i]).filter(r => !TM.S.ctx.has(r.id)).map(r => r.st)).size")
             page.click('#toolbar [data-bulk="e"]')
-            page.wait_for_selector('#modalBox')
-            msg = page.inner_text('#modalBox')
-            check('表示中の %d 本すべて' % n_st in msg and n_st == 7, 'まとめての判断は前後の動画を除く（%s）' % msg.split('\n')[0])
-            page.keyboard.press('Escape')
-            page.wait_for_selector('#modal', state='hidden')
+            page.wait_for_function("TM.S.rows.some(r => r.dec === 'e') && !TM.S.deciding && !document.getElementById('toast').hidden")
+            got = page.evaluate("[TM.S.rows.filter(r => r.dec === 'e').length, TM.S.rows.filter(r => r.dec && TM.S.ctx.has(r.id)).length, document.getElementById('modal').hidden]")
+            msg = page.inner_text('#toast')
+            check(one == 1 and got == [n_st, 0, True] and n_st == 7 and '%d 本を「例外として残す」にしました' % n_st in msg and '元に戻す' in msg,
+                  '1 つの Station の動画には、確認を出さずにまとめて判断を付ける。前後の動画は除く（%s、%s）' % (got, msg))
+            check(len([a for a in c.get('/api/items?season=N260101')[1]['items'] if a[5] == 'e']) == n_st, 'まとめて付けた判断が保存される')
+            page.screenshot(path=os.path.join(out, '03c_bulk_one_station.png'))
+            page.click('#btnUndo')
+            page.wait_for_function("!TM.S.rows.some(r => r.dec)")
+            check(not [a for a in c.get('/api/items?season=N260101')[1]['items'] if a[5]], '「元に戻す」で、まとめて付けた判断を戻せる')
             # 動画を選び直すと、判断できる状態に戻る
             page.click('.row >> text=IMG_0007')
             page.wait_for_function("TM.S.detail && TM.S.detail.stem === 'IMG_0007' && !document.getElementById('detail').classList.contains('stale')")
@@ -356,6 +362,9 @@ def main():
             nv = page.evaluate('TM.S.view.length')
             page.click('#toolbar [data-bulk="k"]')
             page.wait_for_selector('#modalBox [data-x="1"]')
+            msg = page.inner_text('#modalBox')
+            check('表示中の %d 本すべて（' % nv in msg and 'Station）を「残す」にします' in msg,
+                  'いくつもの Station にまたがるときは、まとめての判断の前に確かめる（%s）' % msg.split('\n')[0])
             page.screenshot(path=os.path.join(out, '09_bulk_confirm.png'))
             page.click('#modalBox [data-x="1"]')
             page.wait_for_timeout(500)
@@ -655,11 +664,12 @@ def main():
             page.wait_for_selector('#colMenu', state='hidden')
             check(real_rows() == ['IMG_0005'], '検索に合う値だけで絞り込める')
             page.click('#colClear')
-            # 日時は、日ごとにまとめて出す
+            # 日時は、日ごとにまとめて出す（CSV に行がない 3 本の日時も、自動で読み終わると同じ日に数える）
+            page.wait_for_function("!TM.S.rows.some(r => r.nw === 3) && !TM.S.dtcProg")
             page.click('#thead .colf[data-colf="dtc"]')
             page.wait_for_selector('#colMenu:not([hidden])')
             vals = menu_values()
-            check(any(v.startswith('2025-01-05') and v.endswith('2') for v in vals) and any(v.startswith('NA') for v in vals)
+            check(any(v.startswith('2025-01-05') and v.endswith('5') for v in vals) and any(v.startswith('NA') for v in vals)
                   and any(v.startswith('（空欄）') for v in vals) and '日ごとにまとめて' in page.inner_text('#colMenu'),
                   'DateTimeCorrected は日ごとにまとめる（%s）' % vals)
             page.keyboard.press('Escape')
@@ -692,7 +702,9 @@ def main():
                 page.evaluate("document.querySelector('#tbody').scrollTop = %d * 28" % max(0, v - 3))
                 page.wait_for_timeout(200)
                 page.click('.row[data-v="%d"] .fn' % v)
-                page.wait_for_function("TM.S.detail && TM.S.detail.stem === '%s'" % stem)
+                # 同じ動画を選び直したときも、読み直した詳細が届くまで待つ（届く前に入力すると、届いた詳細で消える）
+                page.wait_for_function("TM.S.detail && TM.S.detail.stem === '%s' && !document.getElementById('detail').classList.contains('stale')" % stem)
+                page.wait_for_timeout(150)
 
             memos = lambda: page.evaluate("Object.fromEntries(TM.S.rows.map(r => [TM.S.data.stations[r.st] + '/' + r.stem, r.memo]))")   # noqa: E731
             open_row('IMG_0002')
@@ -727,7 +739,7 @@ def main():
             page.reload()
             page.wait_for_selector('.row', timeout=10000)
 
-            # 15d. 日時の補正を Station ごとに選ぶ。はじめは「あとで入力する」（NA）
+            # 15d. 日時の補正を Station ごとに選ぶ。はじめは「動画の日時のまま」で、自動で読んだ日時が青い字で出る
             from datetime import datetime as _dt, timedelta as _td
             dt4 = test_sync.mtime_text(sy, ST1, 'IMG_0004.AVI')
             want4 = (_dt.strptime(dt4, '%Y-%m-%dT%H:%M:%SZ') + _td(hours=1)).strftime('%Y-%m-%dT%H:%M:%SZ')
@@ -736,15 +748,55 @@ def main():
             open_row('IMG_0004')
             page.wait_for_selector('#addrow')
             dsec = page.inner_text('#dtcStation')
-            check('日時の補正（BSN0001）' in dsec and 'CSV に足す 3 本' in dsec and page.is_checked('#dtcStation input[value="na"]')
-                  and 'まだ選んでいません' in dsec and '+1:00:00 が 1 本' in dsec,
+            check('日時の補正（BSN0001）' in dsec and 'CSV に足す 3 本' in dsec and page.is_checked('#dtcStation input[value="same"]')
+                  and 'まだ選んでいません' in dsec and '+1:00:00 が 1 本' in dsec and '自動で読み取ります' in dsec,
                   '右側に、Station ごとの日時の補正の欄が出る（%s）' % dsec.replace('\n', ' ')[:120])
-            check('空欄の DateTimeCorrected には NA が入ります（あとで入力する設定）' in page.inner_text('#detail')
-                  and page.get_attribute('#addrow input[data-col="DateTimeCorrected"]', 'placeholder') == 'NA',
+            check('空欄の DateTimeCorrected には、DateTime と同じ %s が入ります（動画の日時のまま）' % dt4 in page.inner_text('#detail')
+                  and page.get_attribute('#addrow input[data-col="DateTimeCorrected"]', 'placeholder') == dt4,
                   '詳細欄に、足す行の DateTimeCorrected に入る値が出る')
+            # 入れ方を選ばなくても、動画の日時を自動で読んで、これから入る値として青い字で出す
+            auto = page.evaluate("TM.S.rows.filter(r => !(r.mask & ~TM.S.folderMask)).map(r => [r.stem, r.dtc, r.nw])")
+            check(auto == [[n, test_sync.mtime_text(sy, ST1, n + '.AVI'), 1] for n in ('IMG_0004', 'IMG_0006', 'IMG_0011')],
+                  'CSV に行がない動画の日時を自動で読んで、DateTimeCorrected に出す（%s）' % auto)
             c4 = page.evaluate(cell4)
-            check(c4 == ['NA', 'dtc plan'], 'これから CSV に入る値が、一覧に色を変えて出る（%s）' % c4)
-            check('日時 未' in page.inner_text('#stationList'), 'Station の一覧に、まだ入れ方を選んでいない印が出る')
+            check(c4 == [dt4, 'dtc plan back'], 'これから CSV に入る値が、一覧に色を変えて出る（%s）' % c4)
+            # 同じ Station で、ファイル名は進んでいるのに日時が戻っている動画は、薄い赤で出す
+            back = page.evaluate("TM.S.rows.filter(r => r.back).map(r => [r.stem, r.dtc, r.back.stem, r.back.dtc])")
+            tip4 = page.evaluate("(() => { const v = TM.S.view.findIndex(i => TM.S.rows[i].stem === 'IMG_0004'); const e = document.querySelector('.row[data-v=\"' + v + '\"] .dtc'); return [e.title, getComputedStyle(e).backgroundColor]; })()")
+            check(['IMG_0004', dt4, 'IMG_0001', '2025-01-05T07:12:00Z'] in back and '一つ前の動画（IMG_0001: 2025-01-05T07:12:00Z）より前の日時です' in tip4[0]
+                  and tip4[1] == 'rgb(248, 226, 221)',
+                  '一つ前の動画より日時が前の動画は、薄い赤で出る（%s）' % tip4)
+            check('日時 未' in page.inner_text('#stationList') and '戻 %d' % len(back) in page.inner_text('#stationList'),
+                  'Station の一覧に、まだ入れ方を選んでいない印と、日時が戻っている動画の本数が出る')
+            page.screenshot(path=os.path.join(out, '16e_auto_datetime.png'))
+            # 保存場所につながっていなくて読めない動画は「（未読）」のままになり、下の帯に本数と「もう一度読む」が出る
+            import sqlite3
+            con = sqlite3.connect(os.path.join(base, 'data', 'seasons', test_sync.S + '.sqlite'))
+            con.execute("UPDATE items SET dt_emb = NULL, dt_kind = NULL, dt_src = NULL WHERE csv = ''")
+            con.commit()
+            con.close()
+            roots = [sy['hdd'], sy['nas_y'], sy['nas_z']]
+            for r in roots:
+                os.rename(r, r + '_off')
+            try:
+                page.focus('#season')
+                page.keyboard.press('Enter')
+                page.wait_for_function("TM.S.dtcRetry && TM.S.rows.filter(r => r.nw === 3).length === 3", timeout=20000)
+                txt = page.inner_text('#dtcProg')
+                wait_cells = page.evaluate("[...document.querySelectorAll('.row .dtc.wait')].map(e => e.textContent)")
+                check('日時を読めなかった動画 3 本' in txt and 'もう一度読む' in txt and wait_cells == ['（未読）'] * 3,
+                      '読めない動画は「（未読）」のままで、下の帯に本数が出る（%s）' % txt)
+                page.screenshot(path=os.path.join(out, '16e2_unreadable.png'))
+            finally:
+                for r in roots:
+                    os.rename(r + '_off', r)
+            page.click('#dtcRetry')
+            page.wait_for_function("!TM.S.rows.some(r => r.nw === 3) && !TM.S.dtcProg", timeout=20000)
+            again = page.evaluate("TM.S.rows.filter(r => !(r.mask & ~TM.S.folderMask)).map(r => [r.stem, r.dtc, r.nw])")
+            check(again == auto and page.evaluate("document.getElementById('dtcProg').hidden"),
+                  'つないでから「もう一度読む」を押すと、日時が入る（%s）' % again)
+            open_row('IMG_0004')
+            page.wait_for_selector('#addrow')
             page.check('#dtcStation input[value="prev"]')
             page.wait_for_function("TM.S.rows.find(r => r.stem === 'IMG_0004').dtc === '%s'" % want4)
             page.wait_for_function("document.querySelector('#dtcStation') && document.querySelector('#dtcStation').innerText.includes('選んだ入れ方')")
@@ -753,6 +805,8 @@ def main():
             check(c4 == [want4, 'dtc plan'] and pl3['csv']['dtc_modes'] == {'bsn0001': 'prev'}
                   and '日時 前' in page.inner_text('#stationList'),
                   '入れ方を選ぶと、その Station の足す行に入る日時が一覧に出て、選択が保存される（%s）' % c4)
+            back2 = page.evaluate("TM.S.rows.filter(r => r.back).map(r => r.stem)")
+            check('IMG_0004' not in back2, '補正を適用して日時が戻らなくなると、薄い赤は消える（%s）' % back2)
             check('一つ前の動画（IMG_0001）の補正（+1:00:00）を適用します' in page.inner_text('#detail')
                   and page.get_attribute('#addrow input[data-col="DateTimeCorrected"]', 'placeholder') == want4,
                   '詳細欄の値も、選んだ入れ方に変わる（%s）' % want4)
@@ -760,14 +814,14 @@ def main():
             check(color[0] != color[1], '新しく入る日時は、字の色がほかと違う（%s）' % color)
             page.screenshot(path=os.path.join(out, '16f_station_datetime.png'))
             # 選んでいない Station に使う既定の入れ方も、ここで変えられる
-            page.select_option('#dtcDefault', 'same')
-            page.wait_for_function("TM.S.data.csv.dtc_default === 'same'")
-            check(c.get('/api/state')[1]['config']['settings']['dtc_mode'] == 'same'
+            page.select_option('#dtcDefault', 'na')
+            page.wait_for_function("TM.S.data.csv.dtc_default === 'na'")
+            check(c.get('/api/state')[1]['config']['settings']['dtc_mode'] == 'na'
                   and page.evaluate("TM.S.rows.find(r => r.stem === 'IMG_0004').dtc") == want4,
                   '既定の入れ方を変えても、Station に選んだ入れ方はそのまま')
             page.wait_for_selector('#dtcDefault')
-            page.select_option('#dtcDefault', 'na')
-            page.wait_for_function("TM.S.data.csv.dtc_default === 'na'")
+            page.select_option('#dtcDefault', 'same')
+            page.wait_for_function("TM.S.data.csv.dtc_default === 'same'")
             page.set_viewport_size({'width': 1180, 'height': 760})
             files_before = test_sync.tree_hashes(sy['hdd'], sy['nas_y'], sy['nas_z'])
             csv_before = open(sy['csv'], 'rb').read()

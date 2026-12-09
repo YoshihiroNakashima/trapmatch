@@ -124,14 +124,16 @@ main {
 #fSearch { margin-top: 8px; width: 100%; }
 #stationList { overflow-y: auto; flex: 1; padding: 4px 6px 8px; }
 .st {
-  display: flex; align-items: center; gap: 6px; padding: 2px 6px; border-radius: 4px; cursor: pointer;
+  display: flex; align-items: center; gap: 4px; padding: 2px 6px; border-radius: 4px; cursor: pointer;
   width: 100%; border: 0; background: none; text-align: left;
 }
 .st:hover { background: var(--paper); }
 .st.on { background: var(--moss-tint); font-weight: 700; }
-.st .nm { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* 印が並んで幅が足りないときは、Station の名前より先に「なし」の印を縮める（名前が縮むのは、その印が縮みきったあと） */
+.st .nm { flex: 1 0.001 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .st b { font-weight: 400; color: var(--muted); font-variant-numeric: tabular-nums; }
-.st .lack { font-size: 10.5px; color: var(--amber); background: var(--amber-tint); border-radius: 3px; padding: 0 4px; white-space: nowrap; }
+.st .lack { font-size: 10.5px; color: var(--amber); background: var(--amber-tint); border-radius: 3px; padding: 0 4px; white-space: nowrap;
+  flex: 0 1000 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 
 /* ---------- 中央: 一覧 */
 #toolbar {
@@ -200,6 +202,8 @@ main {
 .row .dtc.plan { color: var(--newdt); font-style: italic; }
 .row .dtc.newv { color: var(--newdt); }
 .row .dtc.wait { color: var(--muted); font-style: italic; }
+/* 同じ Station で、ファイル名の順で一つ前の動画より日時が前になっている（日時が戻っている）動画は、薄い赤にする */
+.row .dtc.back { background: var(--brick-tint); align-self: stretch; line-height: calc(var(--row) - 1px); }
 .row .sp.na, .row .df { color: var(--muted); }
 .row .sp.add { color: var(--moss); font-weight: 700; }
 .row .df.on { color: var(--bad, #a33a2a); font-weight: 700; }
@@ -291,6 +295,8 @@ main {
 }
 #status b { color: var(--ink); font-weight: 700; }
 #status .right { margin-left: auto; }
+#status .prog { color: var(--newdt); }
+#status .prog button { font-size: 12px; }
 
 /* ---------- 窓 */
 #modal { position: fixed; inset: 0; background: rgba(20, 30, 25, .45); display: flex; align-items: flex-start; justify-content: center; padding: 6vh 16px; z-index: 20; overflow-y: auto; }
@@ -349,8 +355,10 @@ table.grid td.act button { padding: 2px 7px; }
 .memoact { margin: 2px 0 6px; text-align: right; font-size: 12px; }
 
 /* Station の一覧: 日時の補正の印。選んだ Station は青、まだの Station は橙 */
-.dtcb { flex: none; font-size: 10.5px; padding: 0 5px; border-radius: 8px; background: var(--amber-tint); color: var(--amber); white-space: nowrap; }
+.dtcb { flex: none; font-size: 10.5px; padding: 0 4px; border-radius: 8px; background: var(--amber-tint); color: var(--amber); white-space: nowrap; }
 .dtcb.on { background: #e3ecfa; color: var(--newdt); }
+/* Station の一覧: 日時が戻っている動画の本数 */
+.backb { flex: none; font-size: 10.5px; padding: 0 4px; border-radius: 8px; background: var(--brick-tint); color: var(--brick); white-space: nowrap; }
 #dtcStation .dtcsel { flex-direction: column; align-items: flex-start; display: flex; gap: 3px; margin: 4px 0; }
 #dtcStation select { max-width: 100%; }
 #dtcStation .setrow.hint { margin: 6px 0 0; }

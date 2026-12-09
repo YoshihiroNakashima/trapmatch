@@ -54,8 +54,8 @@ def run(store):
 def line(t, name, tail=REAL_DEFAULT_TAIL):
     """書き足されるはずの行（DateTime はファイルの更新日時を分に切り捨てた値）。"""
     dt = datetime.fromtimestamp(t['times'][name]).replace(second=0).strftime('%Y-%m-%dT%H:%M:%SZ')
-    # 足す行の DateTimeCorrected は、既定の入れ方（あとで入力する）では NA
-    return '%s,%s,%s,%s,%s,NA,,,%s' % (S, S, ST, name, dt, tail)
+    # 足す行の DateTimeCorrected は、既定の入れ方（動画の日時のまま）では DateTime と同じ値
+    return '%s,%s,%s,%s,%s,%s,,,%s' % (S, S, ST, name, dt, dt, tail)
 
 
 def snapshot(root):
@@ -298,7 +298,7 @@ def test_videos_that_changed_or_cannot_be_read_are_skipped(tmp_path, monkeypatch
     res = run(store)
     assert (res['targets'], res['added'], res['unreadable']) == (1, 1, 0)
     assert open(t['csv'], encoding='cp932', newline='').read().endswith(
-        '%s,%s,%s,IMG_0032.AVI,2018-06-11T07:00:00Z,NA,,,%s\n' % (S, S, ST, REAL_DEFAULT_TAIL.replace('Add', 'Deer')))
+        '%s,%s,%s,IMG_0032.AVI,2018-06-11T07:00:00Z,2018-06-11T07:00:00Z,,,%s\n' % (S, S, ST, REAL_DEFAULT_TAIL.replace('Add', 'Deer')))
 
 
 def test_works_with_the_hdd_disconnected(tmp_path):

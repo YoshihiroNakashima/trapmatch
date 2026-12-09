@@ -274,8 +274,14 @@ def test_species_and_deleteflag_are_shown(env):
     # DateTimeCorrected は、値をそのまま出す（行によって違えば並べる。空欄は空のまま）
     assert p['csv']['has_dtc'] and items[(ST, 'IMG_0001')][10] == '2025-01-05T07:12:00Z'
     assert items[(ST, 'IMG_0002')][10:12] == ['NA', 0] and items[(ST, 'IMG_0003')][10:12] == ['', 0]
-    # CSV に行がない動画（D）には、これから入る値が出る（既定は「あとで入力する」の NA。区分 1）
-    assert items[(ST, 'IMG_0004')][10:12] == ['NA', 1]
+    # CSV に行がない動画（D）には、これから入る値が出る。既定は「動画の日時のまま」で、動画の日時を読むまでは
+    # 未定（区分 3）。読むと、DateTime に入る値と同じ日時になる（区分 1）
+    assert items[(ST, 'IMG_0004')][10:12] == ['', 3]
+    i4 = items[(ST, 'IMG_0004')][0]
+    r = tm_core.dtc_read_all(store, S, fresh=True)
+    assert r['pending'] == 0 and r['unreadable'] == 0 and r['values'][i4] == [mtime_text(t, ST, 'IMG_0004.AVI'), 1]
+    again = {(p['stations'][a[1]], a[2]): a for a in tm_core.load_payload(store, S)['items']}
+    assert again[(ST, 'IMG_0004')][10:12] == [mtime_text(t, ST, 'IMG_0004.AVI'), 1]
     assert items[(ST, 'IMG_0005')][10] == '2025-01-05T08:00:00Z / 2025-01-05T08:00:30Z'
     assert [tm_core.species_code(v) for v in ('NA', '', ' na ', 'Add', 'ADD', 'Deer', 'Empty')] == [1, 1, 1, 2, 2, 4, 4]
     assert [tm_core.delflag_code(v) for v in ('TRUE', 'true', 'FALSE', 'False', '', 'NA')] == [2, 2, 1, 1, 4, 4]
@@ -397,10 +403,11 @@ def test_sync_makes_the_three_places_agree(env, monkeypatch):
     # J（どの保存場所にも動画がない。削除すると判断）の行は、1 文字も変わらない。DeleteFlag は FALSE のまま
     j0 = [x for x in lines0 if ',IMG_0010.AVI,' in x]
     assert len(j0) == 1 and j0[0] in lines and j0[0].split(',')[i_del] == 'FALSE'
+    # 足した行の DateTimeCorrected は、既定の入れ方（動画の日時のまま）で DateTime と同じ値
     assert lines[-3:] == [
-        '%s,%s,%s,IMG_0004.AVI,%s,NA,,,%s' % (S, S, ST, mtime_text(t, ST, 'IMG_0004.AVI'), REAL_DEFAULT_TAIL),
-        '%s,%s,%s,IMG_0006.AVI,%s,NA,,,%s' % (S, S, ST, mtime_text(t, ST, 'IMG_0006.AVI'),
-                                            REAL_DEFAULT_TAIL.replace('FALSE', 'TRUE', 1)),
+        '%s,%s,%s,IMG_0004.AVI,%s,%s,,,%s' % ((S, S, ST) + (mtime_text(t, ST, 'IMG_0004.AVI'),) * 2 + (REAL_DEFAULT_TAIL,)),
+        '%s,%s,%s,IMG_0006.AVI,%s,%s,,,%s' % ((S, S, ST) + (mtime_text(t, ST, 'IMG_0006.AVI'),) * 2
+                                            + (REAL_DEFAULT_TAIL.replace('FALSE', 'TRUE', 1),)),
         '']
     assert [x for x in lines if x.startswith('N250103,')] == [x for x in lines0 if x.startswith('N250103,')]
     assert not os.path.exists(t['csv'] + '.trapmatch-new')

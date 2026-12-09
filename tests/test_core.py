@@ -856,13 +856,14 @@ def test_datetime_from_file_time(tmp_path):
     assert b'\r' not in raw                                   # 改行は LF のまま
     lines = raw.decode('cp932').split('\n')
     assert lines[0] == REAL_HEADER
-    assert 'N180812,N180812,BSN1053,IMG_0031.AVI,%s,NA,,,%s' % (want31, REAL_DEFAULT_TAIL) in lines
+    # DateTimeCorrected は、既定の入れ方（動画の日時のまま）で DateTime と同じ値になる
+    assert 'N180812,N180812,BSN1053,IMG_0031.AVI,%s,%s,,,%s' % (want31, want31, REAL_DEFAULT_TAIL) in lines
     assert lines[1:31] == open(t['csv'], encoding='cp932', newline='').read().split('\n')[1:31]
     # 手で入れた DateTime は上書きしない
     tm_core.set_field(store, S, i32, 'csv_fields', {'DateTime': '2018-06-11T09:00:00Z', 'Species': 'Deer'})
     res = tm_core.export_csv(store, S, {}, tm_core.Job('x', S))
     text = open(res['path'], encoding='cp932', newline='').read()
-    assert ('N180812,N180812,BSN1053,IMG_0032.AVI,2018-06-11T09:00:00Z,NA,,,%s'
+    assert ('N180812,N180812,BSN1053,IMG_0032.AVI,2018-06-11T09:00:00Z,2018-06-11T09:00:00Z,,,%s'
             % REAL_DEFAULT_TAIL.replace(',Add', ',Deer')) in text.split('\n')
     assert res['added_mtime'] == 1
 

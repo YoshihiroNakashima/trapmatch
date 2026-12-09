@@ -40,7 +40,7 @@
   const DEC_API = { '': '', k: 'keep', d: 'delete', e: 'except' };
   const DEC_CODE = { '': '', keep: 'k', delete: 'd', except: 'e' };
   const ROW_H = 28;
-  const UI_VERSION = '0.7.0';      // この画面のプログラムの版（tm_core.py の VERSION と同じにする）
+  const UI_VERSION = '0.8.0';      // この画面のプログラムの版（tm_core.py の VERSION と同じにする）
 
   const S = {
     cfg: null, ffmpeg: false, dataDir: '', season: '', data: null, busy: false,
@@ -49,6 +49,9 @@
     filt: { mismatch: true, undecided: false, pair: null, states: 0, mask: null, station: null, q: '', cols: {} },
     stCount: null, stLack: [], undo: null, detail: null, detailReq: 0, speed: 1,
     nsrc: 0, full: 0, loadReq: 0, deciding: false, scanning: false,
+    // dtcReadReq: 動画の日時の自動読み取りの番号（Season を開き直したら、前の読み取りをやめる）。dtcProg: その途中経過
+    // stBack: Station ごとの、日時が戻っている動画の本数
+    dtcReadReq: 0, dtcProg: '', dtcRetry: false, stBack: [],
     // 前後の動画: 絞り込んだ一覧に足した「一つ前」「一つ後」の動画（id -> 1: 一つ前、2: 一つ後、3: 両方）
     ctx: new Map(), nreal: 0, showCtx: true, folderMask: 0,
   };
@@ -264,6 +267,7 @@
     S.detailReq++;   // 読み込み中の詳細は、戻ってきても描かない（一覧が空のあいだに描くと落ちる）
     S.data = null; S.rows = []; S.byId = new Map(); S.view = []; S.cur = -1; S.sel.clear(); S.detail = null;
     S.ctx = new Map(); S.nreal = 0;
+    S.dtcReadReq++; S.dtcProg = ''; S.dtcRetry = false;
     $('detail').classList.remove('stale');
     $('rows').innerHTML = ''; $('spacer').style.height = '0px'; $('thead').innerHTML = '';
     $('detail').innerHTML = ''; $('srcBtns').innerHTML = '';
@@ -309,6 +313,7 @@
     // Station ごとに、これから CSV に行を足す動画（動画があって CSV に行がない）の本数。日時の補正を選ぶ対象
     S.stNew = new Int32Array(d.stations.length);
     if (S.showDtc) for (const r of S.rows) if (!(r.mask & ~S.folderMask)) S.stNew[r.st]++;
+    markBackward();
     S.filt = { mismatch: true, undecided: false, pair: null, states: 0, mask: null, station: null, q: '', cols: {} };
     $('fSearch').value = '';
     closeColMenu();
@@ -318,6 +323,7 @@
     showNotice();
     if (S.view.length) select(firstReal(), { quiet: true });
     $('tbody').focus({ preventScroll: true });
+    autoReadDtc();
   }
 
   function showNotice() {
@@ -742,7 +748,7 @@
       const lack = S.stLack[i];
       h += `<button class="st${f.station === i ? ' on' : ''}" data-st="${i}"><span class="nm">${esc(d.stations[i])}</span>` +
         (lack.length ? `<span class="lack" title="この Station の動画が 1 本もない保存場所">${esc(lack.join('、'))} なし</span>` : '') +
-        dtcBadge(i) + `<b>${nf(S.stCount[i])}</b></button>`;
+        dtcBadge(i) + backBadge(i) + `<b>${nf(S.stCount[i])}</b></button>`;
     }
     $('stationList').innerHTML = h;
   }
@@ -759,6 +765,45 @@
     const [m, chosen] = stationDtcMode(i);
     return `<span class="dtcb${chosen ? ' on' : ''}" title="CSV に足す ${nf(S.stNew[i])} 本の DateTimeCorrected: ${DTC_LABEL[m]}` +
       (chosen ? '' : '（この Station には、まだ選んでいません）') + `">日時 ${chosen ? DTC_SHORT[m] : '未'}</span>`;
+  }
+
+  // Station の一覧に出す、日時が戻っている動画の本数
+  function backBadge(i) {
+    const n = S.stBack[i];
+    return n ? `<span class="backb" title="ファイル名の順で一つ前の動画より、DateTimeCorrected の日時が前になっている動画が ${nf(n)} 本あります（一覧で薄い赤に出ます）">戻 ${nf(n)}</span>` : '';
+  }
+
+  // ------------------------------------------------------------ 日時の戻り
+  // 同じ Station の動画をファイル名の順に並べたとき、一つ前の動画より日時（DateTimeCorrected）が前になっている動画に
+  // 印を付ける（ファイルは進んでいるのに日時が戻っている。カメラの時計が途中で初期値に戻ったときなど）。
+  // 比べる相手は、日時として読める値がある動画のうち、いちばん近い前の動画。NA、空欄、未読の動画は飛ばす。
+  // これから入る値（青い字）も、CSV にある値も同じように比べる
+  const RE_DT = /(\d{4})[-:/.](\d{1,2})[-:/.](\d{1,2})[ T/]+(\d{1,2}):(\d{2})(?::(\d{2}))?/;
+  function dtMs(text) {
+    const m = RE_DT.exec(text);
+    return m ? Date.UTC(+m[1], +m[2] - 1, +m[3], +m[4], +m[5], +(m[6] || 0)) : NaN;
+  }
+  function markBackward() {
+    const d = S.data;
+    S.stBack = new Int32Array(d ? d.stations.length : 0);
+    if (!d || !S.showDtc) return;
+    let st = -1, prev = NaN, prevRow = null;
+    for (const r of S.rows) {                  // S.rows は、Station、ファイル名の順
+      if (r.st !== st) { st = r.st; prev = NaN; prevRow = null; }
+      r.back = null;
+      if (!r.dtc || r.nw === 3) continue;
+      let lo, hi;
+      if (r.dtc.indexOf(' / ') < 0) lo = hi = dtMs(r.dtc);
+      else {
+        // 1 本の動画に行が複数あって値が違うとき: いちばん早い値で前の動画と比べ、次の動画とは、いちばん遅い値で比べる
+        const v = r.dtc.split(' / ').map(dtMs).filter((x) => !isNaN(x));
+        lo = v.length ? Math.min(...v) : NaN;
+        hi = v.length ? Math.max(...v) : NaN;
+      }
+      if (isNaN(lo)) continue;
+      if (lo < prev) { r.back = prevRow; S.stBack[st]++; }
+      prev = hi; prevRow = r;
+    }
   }
 
   // ------------------------------------------------------------ 一覧の描画
@@ -779,12 +824,13 @@
   const DTC_NEW_TITLE = {
     1: 'これから同期で CSV に入る値です（まだ CSV にはありません）。入れ方は、右側の「日時の補正」で Station ごとに選べます',
     2: 'TrapMatch が同期で CSV に入れた値です',
-    3: '動画の日時をまだ読んでいないので、入る値は未定です。右側の「日時の補正」で入れ方を選ぶと読みます',
+    3: '動画の日時をまだ読んでいないので、入る値は未定です。自動で読み取り、読めると青い字で出ます（保存場所につながっていないと読めません）',
   };
   function dtcCell(r) {
     if (r.nw === 3) return `<div class="dtc wait" title="${DTC_NEW_TITLE[3]}">（未読）</div>`;
-    const cls = r.nw === 1 ? ' plan' : r.nw === 2 ? ' newv' : (r.dtc === 'NA' ? ' na' : '');
-    return `<div class="dtc${cls}" title="${esc(r.dtc)}${r.nw ? '\n' + DTC_NEW_TITLE[r.nw] : ''}">${esc(r.dtc)}</div>`;
+    const cls = (r.nw === 1 ? ' plan' : r.nw === 2 ? ' newv' : (r.dtc === 'NA' ? ' na' : '')) + (r.back ? ' back' : '');
+    const back = r.back ? `\n一つ前の動画（${esc(r.back.stem)}: ${esc(r.back.dtc)}）より前の日時です。ファイルは進んでいるのに、日時が戻っています` : '';
+    return `<div class="dtc${cls}" title="${esc(r.dtc)}${r.nw ? '\n' + DTC_NEW_TITLE[r.nw] : ''}${back}">${esc(r.dtc)}</div>`;
   }
   function rowHtml(v) {
     const r = S.rows[S.view[v]];
@@ -853,7 +899,8 @@
     $('status').innerHTML =
       `<span>全 <b>${nf(rows.length)}</b> 本</span><span>判断が必要 <b>${nf(needs)}</b> 本</span>` +
       `<span>未判断 <b>${nf(und)}</b> 本</span><span>残す <b>${nf(k)}</b></span><span>削除する <b>${nf(d)}</b></span>` +
-      `<span>例外 <b>${nf(e)}</b></span><span class="right">動画と CSV を変えるのは「書き出しと実行」の同期だけです</span>`;
+      `<span>例外 <b>${nf(e)}</b></span><span id="dtcProg" class="prog"${S.dtcProg ? '' : ' hidden'}>${dtcProgHtml()}</span>` +
+      '<span class="right">動画と CSV を変えるのは「書き出しと実行」の同期だけです</span>';
   }
 
   // ------------------------------------------------------------ 選択
@@ -933,9 +980,12 @@
     if (S.sel.size > 1) {
       const targets = S.rows.filter((r) => S.sel.has(r.id) && !S.ctx.has(r.id));    // 前後の動画には判断を付けない
       if (!targets.length) { toast(CTX_LOCKED); return; }
-      const ok = await confirmBox(`選択した ${nf(targets.length)} 本を「${DEC[code]}」にします。`, DEC[code] + 'にする', code === 'd');
-      if (!ok) return;
+      if (!oneStation(targets)) {
+        const ok = await confirmBox(`選択した ${nf(targets.length)} 本（${nf(stationCount(targets))} Station）を「${DEC[code]}」にします。`, DEC[code] + 'にする', code === 'd');
+        if (!ok) return;
+      }
       await applyDecision(targets, code);
+      toast(`${nf(targets.length)} 本を「${DEC[code]}」にしました（「元に戻す」で戻せます）`);
       return;
     }
     const r = curRow();
@@ -958,13 +1008,19 @@
     const targets = (bySel ? S.rows.filter((r) => S.sel.has(r.id)) : S.view.map((i) => S.rows[i]))
       .filter((r) => !S.ctx.has(r.id));                 // 前後の動画には判断を付けない
     if (!targets.length) { toast(CTX_LOCKED); return; }
-    const what = bySel ? `選択した ${nf(targets.length)} 本` : `表示中の ${nf(targets.length)} 本すべて`;
-    const ok = await confirmBox(`${what}を「${DEC[code]}」にします。` + (code === 'd' ? 'この版ではファイルは変更されず、判断だけが記録されます。' : ''),
-      DEC[code] + 'にする', code === 'd');
-    if (!ok) return;
+    // 1 つの Station の動画にまとめて付けるときは、確認を出さない（Station ごとに続けて判断するときの手間を省く。
+    // 「元に戻す」で戻せる）。いくつもの Station にまたがるときだけ、確かめる
+    if (!oneStation(targets)) {
+      const what = bySel ? `選択した ${nf(targets.length)} 本` : `表示中の ${nf(targets.length)} 本すべて`;
+      const ok = await confirmBox(`${what}（${nf(stationCount(targets))} Station）を「${DEC[code]}」にします。判断を記録するだけで、ファイルは変わりません。`,
+        DEC[code] + 'にする', code === 'd');
+      if (!ok) return;
+    }
     await applyDecision(targets, code);
-    toast(`${nf(targets.length)} 本を「${DEC[code]}」にしました`);
+    toast(`${nf(targets.length)} 本を「${DEC[code]}」にしました（「元に戻す」で戻せます）`);
   }
+  function stationCount(rows) { return new Set(rows.map((r) => r.st)).size; }
+  function oneStation(rows) { return rows.every((r) => r.st === rows[0].st); }
   async function undo() {
     if (!S.undo || blockedByScan()) return;
     const { kind, pairs } = S.undo;
@@ -1056,6 +1112,7 @@
     if (req !== S.detailReq || !S.data) return;
     S.detail = d;
     renderDetail(d);
+    syncDtcRow(d);
     let first = null;
     for (const s of d.sources) if (s.type === 'folder' && s.files.length) { first = { src: s.id, n: 0 }; break; }
     renderSrcButtons(d);
@@ -1107,7 +1164,7 @@
         (x.refs_more ? `、ほか ${nf(x.refs_more)} 通り` : '') + '。'
       : 'この Station には、補正の分かる CSV の行がありません（「一つ前の動画の補正」を選ぶと NA になります）。';
     return `<div class="dsec" id="dtcStation"><h4>日時の補正（${esc(x.station)}）</h4>` +
-      `<p class="hint">この Station で CSV に足す ${nf(x.n_new)} 本の DateTimeCorrected の入れ方を選びます。入る値は、一覧に青い字で出ます。</p>` +
+      `<p class="hint">この Station で CSV に足す ${nf(x.n_new)} 本の DateTimeCorrected の入れ方を選びます。入る値は、一覧に青い字で出ます（動画の日時は、自動で読み取ります）。</p>` +
       '<div class="dtcsel">' + ['same', 'prev', 'na'].map((m) =>
         `<label><input type="radio" name="stDtc" value="${m}"${x.mode === m ? ' checked' : ''}>${DTC_LABEL[m]}</label>`).join('') + '</div>' +
       `<p class="hint" id="stDtcNote">${x.chosen ? 'この Station に選んだ入れ方です。<button class="link" id="stDtcClear">選択を外す</button>'
@@ -1119,17 +1176,66 @@
   }
   // 入れ方を変えたあとに届いた値（これから入る日時）を、一覧に反映する
   function applyDtcValues(r) {
-    for (const [id, v] of Object.entries(r.values || {})) {
+    const vals = Object.entries(r.values || {});
+    if (!vals.length && !r.info && !r.default) return;
+    for (const [id, v] of vals) {
       const row = S.byId.get(Number(id));
       if (row) { row.dtc = v[0]; row.nw = v[1]; }
     }
+    const before = S.stBack.join(',');
+    markBackward();
     if (r.info && S.data && S.data.csv) {
       const key = r.info.station.toLowerCase();
       if (r.info.chosen) S.data.csv.dtc_modes[key] = r.info.mode; else delete S.data.csv.dtc_modes[key];
     }
     if (r.default && S.data && S.data.csv) S.data.csv.dtc_default = r.default;
     renderRows();
-    renderStations();
+    // Station の一覧は、印が変わったときだけ描き直す（読み取りの途中で、押そうとしているボタンを作り直さないため）
+    if (r.info || r.default || S.stBack.join(',') !== before) renderStations();
+  }
+  // 動画の日時の自動読み取り。CSV に行がない動画の DateTimeCorrected に入る日時は、動画の日時を読まないと決まらない
+  // （入れ方が「あとで入力する」の Station を除く）。Season を開いたら、まだ読んでいない動画を裏で少しずつ読み、
+  // 読めた分から一覧に青い字で出す。いま見ている Station の動画を先に読む
+  function dtcProgHtml() {
+    return esc(S.dtcProg) + (S.dtcRetry ? ' <button class="link" id="dtcRetry">もう一度読む</button>' : '');
+  }
+  // retry: 読めなかった動画があるときに、「もう一度読む」を出す
+  function setDtcProg(text, retry) {
+    S.dtcProg = text || '';
+    S.dtcRetry = !!(text && retry);
+    const el = document.getElementById('dtcProg');
+    if (el) { el.innerHTML = dtcProgHtml(); el.hidden = !S.dtcProg; }
+  }
+  $('status').addEventListener('click', (e) => { if (e.target.id === 'dtcRetry') autoReadDtc(); });
+  async function autoReadDtc() {
+    const season = S.season, token = ++S.dtcReadReq;
+    const alive = () => !!S.data && S.season === season && token === S.dtcReadReq;
+    if (!S.data || !S.showDtc || !S.rows.some((r) => r.nw === 3)) { setDtcProg(''); return; }
+    let fresh = true, r = null;
+    for (let n = 0; n < 200000; n++) {
+      if (S.scanning) { setDtcProg(''); return; }      // 走査が終わると一覧を読み直すので、そのときに続きを読む
+      const cur = curRow();
+      const first = S.filt.station !== null ? S.data.stations[S.filt.station] : (cur ? S.data.stations[cur.st] : '');
+      try { r = await api('/api/dtc', { season, all: true, read: true, fresh, first }); } catch (e) {
+        if (alive()) setDtcProg('');                   // 走査や同期の途中など。終わると一覧を読み直して、続きを読む
+        return;
+      }
+      if (!S.data || S.season !== season) return;
+      applyDtcValues(r);                               // 読めた値は、あとから始まった読み取りがあっても一覧に出す
+      if (token !== S.dtcReadReq) return;              // 新しい読み取りが始まっている（続きは、そちらが読む）
+      fresh = false;
+      if (!(r.pending > 0)) break;
+      setDtcProg(`動画の日時を読み取り中（残り ${nf(r.pending)} 本）`);
+    }
+    // 最後に、一覧をサーバーの値にそろえる（読み取りの途中で入れ方を変えたときなどに、古い値を残さないため）
+    try {
+      const all = await api('/api/dtc', { season, all: true });
+      if (!alive()) return;
+      applyDtcValues(all);
+    } catch (e) { /* そろえられなくても、次に開いたときにそろう */ }
+    if (!alive()) return;
+    if (r && r.unreadable) setDtcProg(`日時を読めなかった動画 ${nf(r.unreadable)} 本（保存場所の接続を確かめてください）`, true);
+    else setDtcProg('');
   }
   let dtcBusy = false;
   // いま見ている動画の Station の入れ方を決める（mode が '' なら選択を外す）。動画の日時をまだ読んでいない分は、続けて読む
@@ -1154,6 +1260,7 @@
     } finally {
       dtcBusy = false;
       refreshDetailOnly();
+      autoReadDtc();        // ほかの Station の未読の動画を読み続ける。未読がなくなっていれば、下の帯の知らせを消す
     }
   }
   // 選んでいない Station に使う、既定の入れ方を変える
@@ -1161,6 +1268,7 @@
     if (dtcBusy || !(await setDtcMode(value))) { refreshDetailOnly(); return; }
     try { applyDtcValues(await api('/api/dtc', { season: S.season, all: true })); } catch (e) { toast(e.message, true); }
     refreshDetailOnly();
+    autoReadDtc();          // 動画の日時が要る入れ方に変えたときは、まだ読んでいない動画を読む
   }
   // CSV に足す行の DateTimeCorrected に入る値の説明（入れ方は、上の「日時の補正」で Station ごとに選ぶ）
   function dtcFillHint(f) {
@@ -1197,6 +1305,12 @@
     if (memoEl && document.activeElement === memoEl) return;   // 入力中は書き換えない
     S.detail = d;
     renderDetail(d);
+    syncDtcRow(d);
+  }
+  // 詳細を読んだときに、その動画の日時も読まれる。一覧の行に出す「これから入る値」を、それにそろえる
+  function syncDtcRow(d) {
+    const r = S.byId.get(d.id);
+    if (r && d.dtc_row && (r.dtc !== d.dtc_row[0] || r.nw !== d.dtc_row[1])) applyDtcValues({ values: { [d.id]: d.dtc_row } });
   }
 
   function syncDecideButtons() {
@@ -1348,7 +1462,9 @@
     $(id).addEventListener('click', (e) => { if (e.target.closest('button')) $('tbody').focus({ preventScroll: true }); });
   }
   function saveField(field, value, id) {
-    return api('/api/field', { season: S.season, id, field, value }).catch((e) => toast('保存できませんでした: ' + e.message, true));
+    return api('/api/field', { season: S.season, id, field, value })
+      .then((r) => { if (r && r.dtc_row) applyDtcValues({ values: { [id]: r.dtc_row } }); })
+      .catch((e) => toast('保存できませんでした: ' + e.message, true));
   }
   // 入力の保存は少し待ってから行う。別の動画へ移る前に、待っている保存は必ず済ませる。
   const pending = new Map();   // 'memo:12' -> { timer, run }
@@ -2394,6 +2510,6 @@
     if (['checkbox', 'radio', 'range'].includes(t.type)) $('tbody').focus({ preventScroll: true });
   });
 
-  window.TM = { S, MJ, P };   // 試験と調査用
+  window.TM = { S, MJ, P, markBackward };   // 試験と調査用
   init();
 })();
