@@ -18,8 +18,9 @@ from datetime import datetime, timedelta
 
 import tm_csv
 import tm_media
+import tm_notes
 
-VERSION = '0.8.2'
+VERSION = '0.9.0'
 
 # 状態のビット
 F_MISSING = 1    # 欠け（一部の保存場所にしかない）
@@ -116,6 +117,9 @@ MAX_ADD_DEFAULTS = 100
 
 DTC_MODES = ('same', 'prev', 'na')
 
+# 野帳の、はじめの場所（研究室の Box。「保存場所と設定」で変えられる）
+NOTES_DEFAULT = os.path.join('~', 'Box', 'nakashima.yoshihiro', '森林動物共有', '14_最新のカメラデータ', '野帳写し.xlsx')
+
 DEFAULT_SETTINGS = {
     'ignore_ext': True,
     'exts': ['avi', 'mp4', 'mov'],
@@ -149,6 +153,11 @@ DEFAULT_SETTINGS = {
     'backup_folder': 'DeleteBackup',
     'ext_ref': 'auto',       # CSV の拡張子をそろえる基準の保存場所（'auto' は優先順）
     'ffmpeg': '',
+    # 野帳（カメラの設置と回収の日時を記録した Excel のブック）の場所。ブックの入っているフォルダでもよい。
+    # 「~」は、利用者のホームフォルダ。動画の日時を、野帳の訪問の日時と照らすのに使う（読むだけで、書き換えない）
+    'notes_path': NOTES_DEFAULT,
+    # 野帳の Type の列のうち、照らす対象にするもの。空なら、Season の名前の先頭の英字（N240128 なら N）
+    'notes_type': '',
 }
 
 # 同期のときに、動画がどの保存場所にあるか（HDD はボリューム名、NAS はドライブ文字）を CSV に書く。
@@ -502,6 +511,10 @@ class Store(object):
             v = st['backup_volume'].strip().strip('"')
             if len(v) <= 260 and not any(c in v for c in '\r\n\x00'):
                 o['backup_volume'] = v
+        if isinstance(st.get('notes_path'), str):
+            o['notes_path'] = st['notes_path'].strip().strip('"')
+        if isinstance(st.get('notes_type'), str):
+            o['notes_type'] = re.sub(r'[^A-Za-z0-9]', '', st['notes_type']).upper()[:8]
         if isinstance(st.get('backup_folder'), str):
             v = st['backup_folder'].strip().strip('"').strip('\\/')
             if v and len(v) <= 100 and not re.search(r'[\\/:*?"<>|\r\n\x00]', v) and v not in ('.', '..'):
@@ -604,6 +617,10 @@ class Store(object):
 
 # CSV に行を足したときに DateTimeCorrected へ入れた値の記録（一覧で、新しく入れた日時の色を変えるため）
 SCHEMA_ADDED = 'CREATE TABLE IF NOT EXISTS dtc_added(key TEXT PRIMARY KEY, value TEXT, origin TEXT, at TEXT)'
+# 日時の修正: 動画ごとの補正（DateTime に足す秒数）。同期で DateTimeCorrected に書くまでの、書く予定の値。
+# 照合キーで持つので、走査をやり直しても残る。origin は、どうやって決めたか（JSON）
+SCHEMA_FIX = ('CREATE TABLE IF NOT EXISTS dtc_fix(key TEXT PRIMARY KEY, offset INTEGER NOT NULL,'
+              ' origin TEXT, at TEXT)')
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT);
@@ -1315,6 +1332,10 @@ def load_payload(store, season):
         stations = []
         st_index = {}
         out = []
+        # CSV の値が、入れてある日時の修正どおりになっていれば（CSV をほかの方法で直したあとなど）、その修正は片付ける
+        if _settle(con, csv_meta0):
+            con.commit()
+        src_index = {s['id']: b for b, s in enumerate(used)}
         # これから CSV に行を足す動画の DateTimeCorrected に入る値と、同期で入れた値（一覧で色を変えて出す）
         plan = dtc_plan(con, meta, cfg)[0]
         con.execute(SCHEMA_ADDED)
@@ -1337,15 +1358,18 @@ def load_payload(store, season):
                 stations.append(r[1])
             sp, df = csv_tags(cj, csv_meta0)
             dtc = csv_dtc(cj, csv_meta0)
-            # 区分: 0 = CSV にある値、1 = これから入る値、2 = 同期で入れた値、3 = 動画の日時を読む前で未定
+            # 区分: 0 = CSV にある値、1 = これから入る値（行を足す動画）、2 = 同期で入れた値、
+            #       3 = 動画の日時を読む前で未定、4 = CSV の値を同期で書き換える値（日時の修正）
             new = 0
-            if cj:
-                if r[10] in entered and entered[r[10]] in dtc.split(' / '):
-                    new = 2
-            elif r[0] in plan:
+            if r[0] in plan:
                 dtc, new = plan[r[0]]
+            elif cj and r[10] in entered and entered[r[10]] in dtc.split(' / '):
+                new = 2
+            # 「正とするファイル」に選んである保存場所（一覧の列の番号。選んでいなければ -1）
+            picked = picked_file(files, used, r[9]) if r[9] else None
             out.append([r[0], si, r[2], r[3], r[4] | csvext_flag(files, cj, used, ext_ref, r[9] or ''),
-                        _DEC_CODE.get(r[7] or '', ''), r[8] or '', cells, sp, df, dtc, new])
+                        _DEC_CODE.get(r[7] or '', ''), r[8] or '', cells, sp, df, dtc, new,
+                        src_index[picked[0]['id']] if picked else -1])
         gone = con.execute('SELECT COUNT(*) FROM gone').fetchone()[0]
     finally:
         con.close()
@@ -1782,30 +1806,35 @@ def offset_text(seconds):
                                  rest // 3600, rest % 3600 // 60, rest % 60)
 
 
-def dtc_refs(con, meta, station=None):
+def dtc_refs(con, meta, station=None, fixes=None):
     """補正（DateTimeCorrected と DateTime の差）が分かる動画の並びを、Station ごとに返す。
 
     {Station の小文字: [(並び順, 秒, DateTimeIsOk, DateTimeChange, ファイル名), ...]}（一覧の順）
     CSV の行の DateTime と DateTimeCorrected の両方を日時として読める動画だけ。
     1 本の動画に行が複数あって補正が違うものは、基準にしない。station を渡すと、その Station だけを調べる。
+    fixes（日時の修正。{照合キー: 秒}）を渡すと、修正を入れてある動画では、CSV の値の代わりにその補正を使う。
     """
     csv_meta = meta.get('csv') or {}
     i_dt, i_dtc = csv_meta.get('i_dt', -1), col_index(csv_meta, 'datetimecorrected')
     if i_dt < 0 or i_dtc < 0:
         return {}
     i_ok, i_ch = col_index(csv_meta, 'datetimeisok'), col_index(csv_meta, 'datetimechange')
-    sql, args = "SELECT ord, station, stem, csv FROM items WHERE csv != ''", ()
+    sql, args = "SELECT ord, station, stem, csv, key FROM items WHERE csv != ''", ()
     if station is not None:
         sql, args = sql + ' AND station = ? COLLATE NOCASE', (station,)
+    fixes = fixes or {}
     out = {}
-    for ord_, st, stem, csv_json in con.execute(sql + ' ORDER BY ord', args):
+    for ord_, st, stem, csv_json, key in con.execute(sql + ' ORDER BY ord', args):
         if station is not None and st.casefold() != station.casefold():
             continue
         found = None
         same = True
+        fix = fixes.get(key)
         for r in json.loads(csv_json).get('rows') or []:
             a = tm_media.parse_date_text(r[i_dt]) if i_dt < len(r) else None
             b = tm_media.parse_date_text(r[i_dtc]) if i_dtc < len(r) else None
+            if fix is not None and a is not None:
+                b = a + timedelta(seconds=fix)
             if a is None or b is None:
                 continue
             sec = int((b - a).total_seconds())
@@ -1887,7 +1916,7 @@ def dtc_result(csv_meta, counts):
     """足した行の DateTimeCorrected の結果（画面と記録に出す）。由来ごとの行数。列がなければ None。"""
     if col_index(csv_meta, 'datetimecorrected') < 0:
         return None
-    return {k: counts.get(k, 0) for k in ('same', 'zero', 'shift', 'next', 'none', 'nodt', 'na', 'typed')}
+    return {k: counts.get(k, 0) for k in ('same', 'zero', 'shift', 'next', 'none', 'nodt', 'na', 'typed', 'fix')}
 
 
 def dtc_preview(con, meta, settings, decisions=('keep', 'delete')):
@@ -1899,21 +1928,31 @@ def dtc_preview(con, meta, settings, decisions=('keep', 'delete')):
      'unset_stations': その Station の数,
      'zero': 補正なし, 'shift': 補正あり, 'none': 補正の分かる動画が同じ Station にない（一つ前の動画の補正の内訳）,
      'next': 一つ後の動画を基準にする本数（zero と shift の内数）,
-     'by': [[Station, 補正の文, 本数, 基準の動画], ...]（補正ありの内訳。多い順に 12 件）, 'by_more': 残りの件数}
+     'by': [[Station, 補正の文, 本数, 基準の動画], ...]（補正ありの内訳。多い順に 12 件）, 'by_more': 残りの件数,
+     'fix': 日時の修正（動画ごとの補正）を入れてある本数。入れ方にかかわらず、その補正を足した値が入る}
+    一つ前の動画の補正は、日時の修正を入れてある動画では、その補正を使う（同期で CSV に書く値に合わせる）。
     """
     csv_meta = meta.get('csv')
     out = {'has': col_index(csv_meta, 'datetimecorrected') >= 0, 'default': station_dtc_mode({}, settings, '')[0],
            'n': 0, 'same': 0, 'prev': 0, 'na': 0, 'unset': 0, 'unset_stations': 0,
-           'zero': 0, 'shift': 0, 'none': 0, 'next': 0, 'by': [], 'by_more': 0}
+           'zero': 0, 'shift': 0, 'none': 0, 'next': 0, 'by': [], 'by_more': 0, 'fix': 0}
     if not out['has']:
         return out
-    cand = [(ord_, st) for ord_, st, decision in con.execute(
-        "SELECT ord, station, decision FROM items WHERE csv = '' ORDER BY ord") if (decision or '') in decisions]
+    fixes = load_fixes(con)
+    cand = []
+    for ord_, st, decision, key in con.execute("SELECT ord, station, decision, key FROM items WHERE csv = '' ORDER BY ord"):
+        if (decision or '') not in decisions:
+            continue
+        if key in fixes:
+            out['n'] += 1
+            out['fix'] += 1
+        else:
+            cand.append((ord_, st))
     modes = {}
     for _o, st in cand:
         if st not in modes:
             modes[st] = station_dtc_mode(meta, settings, st)
-    refs = dtc_refs(con, meta) if any(m == 'prev' for m, _c in modes.values()) else {}
+    refs = dtc_refs(con, meta, fixes=fixes) if any(m == 'prev' for m, _c in modes.values()) else {}
     out['unset_stations'] = sum(1 for _m, chosen in modes.values() if not chosen)
     by = {}
     for ord_, st in cand:
@@ -2046,7 +2085,8 @@ def dtc_plan(con, meta, cfg, station=None, budget=0.0, failed=None, only=None):
         dtc_read(con, meta, cfg, station, budget, failed)
     settings = cfg['settings']
     used = meta['sources']
-    sql = "SELECT id, station, files, csv_fields, dt_emb, dt_kind, ord FROM items WHERE csv = ''"
+    fixes = load_fixes(con)
+    sql = "SELECT id, station, files, csv_fields, dt_emb, dt_kind, ord, key FROM items WHERE csv = ''"
     if only is not None:
         only = [int(x) for x in only]
         cand = []
@@ -2064,25 +2104,27 @@ def dtc_plan(con, meta, cfg, station=None, budget=0.0, failed=None, only=None):
     prev_st = [st for st, m in modes.items() if m == 'prev']
     refs = {}
     if len(prev_st) > 12:
-        refs = dtc_refs(con, meta)
+        refs = dtc_refs(con, meta, fixes=fixes)
     else:
         for st in prev_st:
-            refs.update(dtc_refs(con, meta, st))
+            refs.update(dtc_refs(con, meta, st, fixes))
     out = {}
     pending = unreadable = 0
     minute_only = None
     cols = {h.strip().casefold(): i for i, h in reversed(list(enumerate(csv_meta['header'])))}
     i_dt = csv_meta['i_dt']
     i_dtc = col_index(csv_meta, 'datetimecorrected')
+    fmt = csv_meta.get('dtcfmt') or csv_meta.get('dtfmt')
     embedded = reads_embedded(settings)
-    for item_id, st, files, cf, dt_emb, dt_kind, ord_ in cand:
+    for item_id, st, files, cf, dt_emb, dt_kind, ord_, key in cand:
         mode = modes[st]
         cf = json.loads(cf) if cf else None
         typed_dtc = _typed_dt(cf, cols, i_dtc)
         if typed_dtc:
             out[item_id] = [typed_dtc, 1]
             continue
-        if mode == 'na':
+        fix = fixes.get(key)
+        if fix is None and mode == 'na':
             out[item_id] = ['NA', 1]
             continue
         typed = _typed_dt(cf, cols, i_dt)
@@ -2101,8 +2143,529 @@ def dtc_plan(con, meta, cfg, station=None, budget=0.0, failed=None, only=None):
             if minute_only is None:
                 minute_only = bool((dt_profile(con, meta) or {}).get('minute_only'))
             text = fill_datetime(it, used, settings, csv_meta['dtfmt'], minute_only)[0]
-        out[item_id] = [fill_dtc(it, text, csv_meta, mode, refs)[0], 1]
+        if fix is not None:
+            # 日時の修正が入っている動画: DateTime に、その補正を足した値
+            out[item_id] = [shifted_text(text, fix, fmt) or 'NA', 1]
+        else:
+            out[item_id] = [fill_dtc(it, text, csv_meta, mode, refs)[0], 1]
+    if fixes and i_dt >= 0:
+        # CSV に行がある動画に入れた日時の修正: いまの CSV の値と違えば、同期で書き換える値として出す（区分 4）
+        sql = ("SELECT i.id, i.csv, f.offset FROM items i JOIN dtc_fix f ON f.key = i.key"
+               " WHERE i.csv != ''")
+        if only is not None:
+            rows = []
+            for k in range(0, len(only), 500):
+                part = only[k:k + 500]
+                rows += con.execute(sql + ' AND i.id IN (%s)' % ','.join('?' * len(part)), part).fetchall()
+        elif station is not None:
+            rows = con.execute(sql + ' AND i.station = ? COLLATE NOCASE', (station,)).fetchall()
+        else:
+            rows = con.execute(sql).fetchall()
+        for item_id, cj_text, offset in rows:
+            cj = json.loads(cj_text)
+            vals = fixed_values(cj, csv_meta, offset)
+            if vals and not same_times(vals, cj.get('dtc') or []):
+                out[item_id] = [' / '.join(vals), 4]
     return out, pending, unreadable
+
+
+def load_fixes(con):
+    """日時の修正（動画ごとの補正）を読む。{照合キー: DateTime に足す秒数}"""
+    con.execute(SCHEMA_FIX)
+    return dict(con.execute('SELECT key, offset FROM dtc_fix'))
+
+
+def shifted_text(dt_text, offset, fmt):
+    """DateTime の文字列に補正（秒）を足して、fmt の書式の文字列にする。日時として読めなければ None。"""
+    text = (dt_text or '').strip()
+    dt = tm_media.parse_date_text(text) if text and text.upper() != 'NA' else None
+    if dt is None:
+        return None
+    return format_dt(dt + timedelta(seconds=offset), fmt)
+
+
+def fixed_values(cj, csv_meta, offset):
+    """CSV に行がある動画に補正を入れたときの DateTimeCorrected（記録してある行から求める。違う値は並べる）。
+
+    補正は行ごとの DateTime に足すので、1 本の動画に行が複数あって DateTime が違えば、値も行ごとに違う。
+    """
+    i_dt = csv_meta.get('i_dt', -1)
+    fmt = csv_meta.get('dtcfmt') or csv_meta.get('dtfmt')
+    texts = [r[i_dt] for r in cj.get('rows') or [] if 0 <= i_dt < len(r)] or [cj.get('dt', '')]
+    vals = []
+    for t in texts:
+        v = shifted_text(t, offset, fmt)
+        if v and v not in vals:
+            vals.append(v)
+    return vals
+
+
+def same_times(a, b):
+    """日時の文字列のリスト 2 つが、同じ日時の集まりか（書式の違いは問わない。日時として読めない値は文字で比べる）。"""
+    def norm(xs):
+        return set(tm_media.parse_date_text(x) or x.strip() for x in xs if x and x.strip())
+    return norm(a) == norm(b)
+
+
+def item_base_text(cj):
+    """CSV に行がある動画の、カメラの日時（DateTime 列の値。最初の行）。"""
+    return (cj.get('dt') or '').strip()
+
+
+def dtc_sequence(con, meta, cfg, station=None):
+    """動画の並び（一覧の順）と、カメラの日時（DateTime）、いまの DateTimeCorrected（これから入る値を含む）。
+
+    [{'id', 'key', 'station', 'stem', 'ord', 'has_csv', 'base'（datetime か None）, 'base_text',
+      'cur'（datetime か None）, 'cur_text', 'code'（一覧の区分）, 'fix'（入っている補正の秒数か None）}]
+    カメラの日時は、CSV に行がある動画ではその行の DateTime、行がない動画では、行を足すときに DateTime に入れる値。
+    1 本の動画に行が複数あって値が違うときは、最初の値を使う。
+    """
+    csv_meta = meta.get('csv')
+    if not csv_meta:
+        return []
+    settings = cfg['settings']
+    used = meta['sources']
+    plan = dtc_plan(con, meta, cfg, station)[0]
+    fixes = load_fixes(con)
+    con.execute(SCHEMA_ADDED)
+    entered = dict(con.execute('SELECT key, value FROM dtc_added'))
+    cols = {h.strip().casefold(): i for i, h in reversed(list(enumerate(csv_meta['header'])))}
+    i_dt = csv_meta['i_dt']
+    embedded = reads_embedded(settings)
+    minute_only = None
+    sql, args = ('SELECT id, key, station, stem, ord, csv, files, csv_fields, dt_emb, dt_kind FROM items', ())
+    if station is not None:
+        sql, args = sql + ' WHERE station = ? COLLATE NOCASE', (station,)
+    out = []
+    for item_id, key, st, stem, ord_, cj_text, files, cf, dt_emb, dt_kind in con.execute(sql + ' ORDER BY ord', args):
+        code = 0
+        if cj_text:
+            cj = json.loads(cj_text)
+            base_text = item_base_text(cj)
+            cur_text = csv_dtc(cj, csv_meta)
+            if key in entered and entered[key] in cur_text.split(' / '):
+                code = 2
+        else:
+            cf = json.loads(cf) if cf else None
+            base_text = _typed_dt(cf, cols, i_dt)
+            if not base_text and i_dt >= 0 and not (embedded and dt_emb is None):
+                if minute_only is None:
+                    minute_only = bool((dt_profile(con, meta) or {}).get('minute_only'))
+                it = {'id': item_id, 'station': st, 'ord': ord_, 'dt_emb': dt_emb, 'dt_kind': dt_kind,
+                      'files': json.loads(files)}
+                base_text = fill_datetime(it, used, settings, csv_meta['dtfmt'], minute_only)[0]
+            cur_text = ''
+        if item_id in plan:
+            cur_text, code = plan[item_id]
+        base = tm_media.parse_date_text(base_text) if base_text and base_text.upper() != 'NA' else None
+        cur = None
+        for part in (cur_text or '').split(' / '):
+            cur = tm_media.parse_date_text(part) if part.strip() and part.strip().upper() != 'NA' else None
+            if cur is not None:
+                break
+        out.append({'id': item_id, 'key': key, 'station': st, 'stem': stem, 'ord': ord_, 'has_csv': bool(cj_text),
+                    'base': base, 'base_text': base_text, 'cur': cur, 'cur_text': cur_text or '', 'code': code,
+                    'fix': fixes.get(key)})
+    return out
+
+
+def clock_breaks(seq):
+    """カメラの日時が、一つ前の動画（日時の分かるもの）より前になっている動画の位置（seq の添字）。
+
+    カメラの時計が途中で止まって初期値に戻ったところ。そこから先は、時計のずれ（補正）が変わる。
+    """
+    out = []
+    prev = None
+    for i, x in enumerate(seq):
+        if x['base'] is None:
+            continue
+        if prev is not None and x['base'] < prev:
+            out.append(i)
+        prev = x['base']
+    return out
+
+
+def fix_range(seq, index, scope, stop=True):
+    """補正を入れる動画の範囲（seq の添字のリスト。カメラの日時が分かる動画だけ）。
+
+    scope: 'one' その動画だけ、'after' その動画から後ろ、'before' その動画から前、'all' Station のすべて。
+    stop が真なら、カメラの日時が戻るところ（clock_breaks）を越えない。同じ補正が当てはまるのは、時計が
+    止まらずに進んでいたあいだだけなので。
+    """
+    lo, hi = 0, len(seq) - 1
+    if scope == 'one':
+        lo = hi = index
+    elif scope == 'after':
+        lo = index
+    elif scope == 'before':
+        hi = index
+    if stop and scope != 'one':
+        for b in clock_breaks(seq):
+            if b <= index:
+                lo = max(lo, b)
+            else:
+                hi = min(hi, b - 1)
+                break
+    return [i for i in range(lo, hi + 1) if seq[i]['base'] is not None]
+
+
+def parse_user_time(text):
+    """利用者が入れた日時（2026/12/12 13:56、秒は任意）を読む。読めなければ ValueError。"""
+    t = (text or '').strip().replace('　', ' ')
+    dt = tm_media.parse_date_text(t) if t else None
+    if dt is None:
+        raise ValueError('日時は「2026/12/12 13:56」の形で入れてください（秒まで入れるときは 2026/12/12 13:56:07）。')
+    return dt
+
+
+def station_values(con, meta, cfg, station):
+    """Station のすべての動画の、一覧に出す DateTimeCorrected（{動画の番号: [値, 区分]}）。
+
+    日時の修正を入れたり取り消したりしたあとに、画面の一覧をそろえるために返す。
+    """
+    return {x['id']: [x['cur_text'], x['code']] for x in dtc_sequence(con, meta, cfg, station)}
+
+
+def _write_fixes(con, pairs, origin):
+    """日時の修正を保存する。pairs は [(照合キー, 秒 か None)]（None は取り消し）。"""
+    con.execute(SCHEMA_FIX)
+    at = now_text()
+    text = json.dumps(origin, ensure_ascii=False) if origin is not None else ''
+    for key, offset in pairs:
+        if offset is None:
+            con.execute('DELETE FROM dtc_fix WHERE key = ?', (key,))
+        else:
+            con.execute('INSERT OR REPLACE INTO dtc_fix(key, offset, origin, at) VALUES(?,?,?,?)',
+                        (key, int(offset), text, at))
+
+
+def set_dtc_fix(store, season, item_id, when, scope='one', stop=True):
+    """動画を 1 本選んで正しい日時を入れ、同じ補正を、同じ Station のほかの動画にも入れる。
+
+    when は正しい日時（2026/12/12 13:56）。補正は「正しい日時 − その動画のカメラの日時（DateTime）」で、
+    範囲（fix_range）の動画すべてに、同じ補正を入れる。CSV は変えない（同期のときに DateTimeCorrected に書く）。
+    戻り値: {'station', 'offset', 'offset_text', 'n', 'first', 'last', 'undo': [[動画の番号, 前の補正か None]],
+             'values': その Station の一覧の値}
+    """
+    if scope not in ('one', 'after', 'before', 'all'):
+        raise ValueError('範囲の指定が正しくありません')
+    true_time = parse_user_time(when)
+    cfg = store.config()
+    con = store.connect(season)
+    try:
+        meta = get_meta(con)
+        csv_meta = meta.get('csv')
+        if not csv_meta or col_index(csv_meta, 'datetimecorrected') < 0 or csv_meta.get('i_dt', -1) < 0:
+            raise ValueError('CSV に DateTime と DateTimeCorrected の列がないので、日時の修正はできません')
+        row = con.execute('SELECT station FROM items WHERE id = ?', (int(item_id),)).fetchone()
+        if row is None:
+            raise KeyError('動画が見つかりません')
+        station = row[0]
+        seq = dtc_sequence(con, meta, cfg, station)
+        index = next(i for i, x in enumerate(seq) if x['id'] == int(item_id))
+        me = seq[index]
+        if me['base'] is None:
+            raise ValueError('この動画は、カメラの日時（DateTime）が分からないので、補正を決められません。')
+        offset = int((true_time - me['base']).total_seconds())
+        targets = [seq[i] for i in fix_range(seq, index, scope, bool(stop))]
+        undo = [[x['id'], x['fix']] for x in targets]
+        _write_fixes(con, [(x['key'], offset) for x in targets],
+                     {'how': 'manual', 'anchor': me['stem'], 'time': true_time.strftime('%Y/%m/%d %H:%M:%S'),
+                      'scope': scope, 'stop': bool(stop)})
+        # CSV の値が、すでにその補正どおりの動画には、書くことがない（修正の記録を残さない）
+        _settle(con, csv_meta, set(x['key'] for x in targets))
+        con.commit()
+        values = station_values(con, meta, cfg, station)
+    finally:
+        con.close()
+    return {'station': station, 'offset': offset, 'offset_text': offset_text(offset), 'n': len(targets),
+            'first': targets[0]['stem'], 'last': targets[-1]['stem'], 'undo': undo, 'values': values}
+
+
+def clear_dtc_fix(store, season, item_id, scope='one'):
+    """入れてある日時の修正を取り消す（scope: 'one' その動画だけ、'all' その Station のすべて）。"""
+    cfg = store.config()
+    con = store.connect(season)
+    try:
+        meta = get_meta(con)
+        row = con.execute('SELECT station FROM items WHERE id = ?', (int(item_id),)).fetchone()
+        if row is None:
+            raise KeyError('動画が見つかりません')
+        station = row[0]
+        seq = dtc_sequence(con, meta, cfg, station)
+        targets = [x for x in seq if x['fix'] is not None and (scope == 'all' or x['id'] == int(item_id))]
+        _write_fixes(con, [(x['key'], None) for x in targets], None)
+        con.commit()
+        values = station_values(con, meta, cfg, station)
+    finally:
+        con.close()
+    return {'station': station, 'n': len(targets), 'undo': [[x['id'], x['fix']] for x in targets], 'values': values}
+
+
+def restore_dtc_fixes(store, season, pairs):
+    """日時の修正を、渡された状態に戻す（「元に戻す」用）。pairs は [[動画の番号, 補正の秒数か None]]。"""
+    cfg = store.config()
+    con = store.connect(season)
+    try:
+        meta = get_meta(con)
+        keys = {}
+        stations = set()
+        for item_id, _off in pairs:
+            r = con.execute('SELECT key, station FROM items WHERE id = ?', (int(item_id),)).fetchone()
+            if r is not None:
+                keys[int(item_id)] = r[0]
+                stations.add(r[1])
+        _write_fixes(con, [(keys[int(i)], off) for i, off in pairs if int(i) in keys], {'how': 'undo'})
+        _settle(con, meta.get('csv'), set(keys.values()))
+        con.commit()
+        values = {}
+        for st in stations:
+            values.update(station_values(con, meta, cfg, st))
+    finally:
+        con.close()
+    return {'n': len(keys), 'values': values}
+
+
+def dtfix_info(con, meta, cfg, it):
+    """動画の詳細に出す、日時の修正の欄の中身（CSV に DateTime と DateTimeCorrected の列があるときだけ）。"""
+    csv_meta = meta.get('csv')
+    if not csv_meta or col_index(csv_meta, 'datetimecorrected') < 0 or csv_meta.get('i_dt', -1) < 0:
+        return None
+    seq = dtc_sequence(con, meta, cfg, it['station'])
+    index = next((i for i, x in enumerate(seq) if x['id'] == it['id']), None)
+    if index is None:
+        return None
+    me = seq[index]
+    seg = fix_range(seq, index, 'all', True)
+    csv_now = csv_dtc(it['csv'], csv_meta) if it['csv'] else ''
+    return {
+        'base': me['base_text'], 'has_base': me['base'] is not None, 'has_csv': me['has_csv'],
+        'csv': csv_now, 'cur': me['cur_text'], 'code': me['code'],
+        'fix': me['fix'], 'fix_text': offset_text(me['fix']) if me['fix'] is not None else '',
+        # いまの補正（CSV の値とカメラの日時の差）。値がなければ None
+        'now': int((me['cur'] - me['base']).total_seconds()) if me['cur'] is not None and me['base'] is not None else None,
+        'n_station': sum(1 for x in seq if x['base'] is not None), 'n_fix': sum(1 for x in seq if x['fix'] is not None),
+        'n_after': len(fix_range(seq, index, 'after', True)), 'n_before': len(fix_range(seq, index, 'before', True)),
+        'n_after_all': len(fix_range(seq, index, 'after', False)),
+        'n_before_all': len(fix_range(seq, index, 'before', False)),
+        'breaks': len(clock_breaks(seq)),
+        # カメラの日時が戻るところで区切った、この動画の区間（最初と最後のファイル名、本数）
+        'seg': [seq[seg[0]]['stem'], seq[seg[-1]]['stem']] if seg else None, 'n_all': len(seg),
+    }
+
+
+# ---------------------------------------------------------------- 野帳の訪問の日時と照らす
+def _when_text(dt):
+    """日時を、画面に出す形（2026/12/12 13:56。秒が 0 でなければ秒も）にする。"""
+    if dt is None:
+        return ''
+    return dt.strftime('%Y/%m/%d %H:%M') if dt.second == 0 else dt.strftime('%Y/%m/%d %H:%M:%S')
+
+
+def notes_check(store, season):
+    """動画の日時を、野帳の設置と回収の日時に照らす（何も変えない）。
+
+    Station ごとに、設置（その回収より前の、同じ Station の最後の訪問）と回収（この Season の訪問）の日時、
+    最初と最後の動画の日時、食い違い、補正の提案を返す（tm_notes.analyse）。
+    野帳の Season は、Season の名前の 6 桁の数字で、Type は、設定の値か、Season の名前の先頭の英字で照らす。
+    Station は、名前の末尾の数字で照らす（BSN0734 なら 734）。
+    """
+    cfg = store.config()
+    settings = cfg['settings']
+    # 野帳を先に読む（場所の指定や、ブックの中身に問題があれば、まずそれを知らせる）
+    notes = tm_notes.load(settings.get('notes_path', ''))
+    con = store.connect(season)
+    try:
+        meta = get_meta(con)
+        csv_meta = meta.get('csv')
+        if not csv_meta or col_index(csv_meta, 'datetimecorrected') < 0 or csv_meta.get('i_dt', -1) < 0:
+            raise ValueError('CSV に DateTime と DateTimeCorrected の列がないので、野帳と照らせません')
+        name = meta.get('season', season)
+        typ, digits = tm_notes.season_code(name)
+        if not digits:
+            raise ValueError('Season の名前（%s）に 6 桁の数字がないので、野帳のどの Season か決められません' % name)
+        note_type = (settings.get('notes_type') or typ) if notes['info']['has_type'] else ''
+        wins = tm_notes.windows(notes['visits'], note_type, digits)
+        seq = dtc_sequence(con, meta, cfg)
+    finally:
+        con.close()
+    by, order = {}, []
+    for x in seq:
+        if x['station'] not in by:
+            by[x['station']] = []
+            order.append(x['station'])
+        by[x['station']].append(x)
+    rows = []
+    seen = set()
+    count = {'ok': 0, 'check': 0, 'nonote': 0, 'proposals': 0, 'change': 0}
+    for st in order:
+        num = tm_notes.station_number(st)
+        win = wins.get(num) if num is not None else None
+        if win is not None:
+            seen.add(num)
+        a = tm_notes.analyse(by[st], win)
+        count[a['status']] += 1
+        props = []
+        for p in a['proposals']:
+            props.append({
+                'first_id': p['first_id'], 'last_id': p['last_id'], 'first_stem': p['first_stem'],
+                'last_stem': p['last_stem'], 'n': p['n'], 'n_change': p['n_change'], 'offset': p['offset'],
+                'offset_text': offset_text(p['offset']), 'how': p['how'], 'sure': p['sure'], 'warn': p['warn'],
+                'anchor_base': _when_text(p['anchor_base']), 'anchor_true': _when_text(p['anchor_true']),
+                'from': _when_text(p['from']), 'to': _when_text(p['to'])})
+            if p['n_change']:
+                count['proposals'] += 1
+                count['change'] += p['n_change']
+
+        def end(x):
+            return {'id': x['id'], 'stem': x['stem'], 'text': _when_text(x['cur']),
+                    'base': _when_text(x['base'])} if x else None
+        rows.append({
+            'station': st, 'n': a['n'], 'status': a['status'], 'issues': a['issues'],
+            'install': tm_notes.visit_brief(win['install']) if win else None,
+            'retrieval': tm_notes.visit_brief(win['retrieval']) if win else None,
+            'sd': win['sd'] if win else '', 'first': end(a['first']), 'last': end(a['last']),
+            'first_id': by[st][0]['id'], 'n_seg': a.get('n_seg', 0),
+            'n_fix': sum(1 for x in by[st] if x['fix'] is not None), 'proposals': props})
+    # 野帳にはこの Season の訪問があるのに、動画も CSV の行もない Station
+    absent = sorted(n for n in wins if n not in seen)
+    return {'path': notes['path'], 'mtime': notes['mtime'], 'sheet': notes['sheet'], 'type': note_type,
+            'season': digits, 'info': notes['info'], 'tolerance': tm_notes.TOLERANCE // 60,
+            'stations': rows, 'count': count, 'absent': absent[:60], 'n_absent': len(absent)}
+
+
+def notes_apply(store, season, picks):
+    """野帳からの提案を、日時の修正として入れる（CSV は変えない。同期のときに書く）。
+
+    picks は [{'first_id', 'last_id', 'offset'}]: Station の、first_id から last_id までの動画（一覧の順）に、
+    補正 offset（秒）を入れる。カメラの日時が分からない動画には入れない。
+    戻り値: {'n', 'stations', 'undo': [[動画の番号, 前の補正か None]], 'values': 一覧の値}
+    """
+    cfg = store.config()
+    con = store.connect(season)
+    try:
+        meta = get_meta(con)
+        undo = []
+        values = {}
+        stations = []
+        for p in picks:
+            row = con.execute('SELECT station FROM items WHERE id = ?', (int(p['first_id']),)).fetchone()
+            if row is None:
+                continue
+            station = row[0]
+            seq = dtc_sequence(con, meta, cfg, station)
+            pos = {x['id']: i for i, x in enumerate(seq)}
+            if int(p['first_id']) not in pos or int(p['last_id']) not in pos:
+                continue
+            lo, hi = sorted((pos[int(p['first_id'])], pos[int(p['last_id'])]))
+            targets = [x for x in seq[lo:hi + 1] if x['base'] is not None]
+            undo += [[x['id'], x['fix']] for x in targets]
+            _write_fixes(con, [(x['key'], int(p['offset'])) for x in targets],
+                         {'how': 'notes', 'first': seq[lo]['stem'], 'last': seq[hi]['stem']})
+            _settle(con, meta.get('csv'), set(x['key'] for x in targets))
+            stations.append(station)
+        con.commit()
+        for st in dict.fromkeys(stations):
+            values.update(station_values(con, meta, cfg, st))
+    finally:
+        con.close()
+    return {'n': len(undo), 'stations': len(set(stations)), 'undo': undo, 'values': values}
+
+
+# ---------------------------------------------------------------- 正とするファイルをまとめて選ぶ
+PICK_RULES = ('largest', 'smallest', 'oldest', 'newest', 'clear')
+
+
+def choose_pick(files, used, rule):
+    """決め方に従って、正とするファイルを選ぶ。(選んだファイルを表す文字列, 選べなかった理由) を返す。
+
+    rule: 'src:<保存場所の id>'（その保存場所のファイル）、'largest' / 'smallest'（サイズ）、
+          'oldest' / 'newest'（更新日時）、'clear'（選択を外す）
+    同じ大きさのファイルは、同じ内容の控えとして扱う。決め方に当てはまるファイルが、中身の違うものを含めて
+    いくつもあるとき（選んだ保存場所に、サイズの違うファイルが複数あるなど）は、選ばない。
+    """
+    if rule == 'clear':
+        return '', ''
+    cands = []
+    for s in used:
+        if s['type'] != 'folder':
+            continue
+        fl = files.get(s['id']) or []
+        for f in fl:
+            cands.append((s, f, fl))
+    if rule.startswith('src:'):
+        cands = [c for c in cands if c[0]['id'] == rule[4:]]
+        if not cands:
+            return None, 'none'
+    elif cands:
+        if rule in ('largest', 'smallest'):
+            best = (max if rule == 'largest' else min)(c[1][1] for c in cands)
+            cands = [c for c in cands if c[1][1] == best]
+        else:
+            best = (min if rule == 'oldest' else max)(c[1][2] for c in cands)
+            cands = [c for c in cands if c[1][2] == best]
+    if not cands:
+        return None, 'none'
+    if len(set((ext_of(c[1][0]).lower(), c[1][1]) for c in cands)) > 1:
+        return None, 'several'
+    s, f, fl = cands[0]
+    return pick_id(s['id'], f, fl), ''
+
+
+def set_picks(store, season, ids, rule):
+    """サイズ違い、場所内の重複の動画について、「正とするファイル」を決め方に従ってまとめて選ぶ。
+
+    戻り値: {'n': 選んだ（または外した）本数, 'undo': [[動画の番号, 前の選択]],
+             'skipped': {'notneeded': 選ぶ必要のない動画, 'none': 当てはまるファイルがない, 'several': 決められない}}
+    """
+    if rule not in PICK_RULES and not rule.startswith('src:'):
+        raise ValueError('決め方の指定が正しくありません')
+    con = store.connect(season)
+    try:
+        used = get_meta(con)['sources']
+        if rule.startswith('src:') and not any(s['id'] == rule[4:] and s['type'] == 'folder' for s in used):
+            raise ValueError('その保存場所は、この Season の走査に入っていません')
+        undo = []
+        values = {}          # {動画の番号: 選んだ保存場所の、一覧の列の番号（外したら -1）}
+        src_index = {s['id']: b for b, s in enumerate(used)}
+        skipped = {'notneeded': 0, 'none': 0, 'several': 0}
+        for item_id in ids:
+            r = con.execute('SELECT flags, files, pick FROM items WHERE id = ?', (int(item_id),)).fetchone()
+            if r is None:
+                continue
+            if not r[0] & (F_SIZE | F_DUP):
+                skipped['notneeded'] += 1
+                continue
+            pick, why = choose_pick(json.loads(r[1]), used, rule)
+            if pick is None:
+                skipped[why] += 1
+                continue
+            if pick != (r[2] or ''):
+                undo.append([int(item_id), r[2] or ''])
+                con.execute('UPDATE items SET pick = ? WHERE id = ?', (pick, int(item_id)))
+                values[int(item_id)] = src_index.get(pick.partition(':')[0], -1) if pick else -1
+        con.commit()
+    finally:
+        con.close()
+    return {'n': len(undo), 'undo': undo, 'skipped': skipped, 'values': values}
+
+
+def restore_picks(store, season, pairs):
+    """「正とするファイル」の選択を、渡された状態に戻す（「元に戻す」用）。pairs は [[動画の番号, 選択]]。"""
+    con = store.connect(season)
+    try:
+        used = get_meta(con)['sources']
+        src_index = {s['id']: b for b, s in enumerate(used)}
+        values = {}
+        for item_id, pick in pairs:
+            con.execute('UPDATE items SET pick = ? WHERE id = ?', (str(pick or ''), int(item_id)))
+            r = con.execute('SELECT files FROM items WHERE id = ?', (int(item_id),)).fetchone()
+            found = picked_file(json.loads(r[0]), used, str(pick or '')) if r and pick else None
+            values[int(item_id)] = src_index[found[0]['id']] if found else -1
+        con.commit()
+    finally:
+        con.close()
+    return {'n': len(pairs), 'values': values}
 
 
 def dtc_station_info(con, meta, cfg, station):
@@ -2111,7 +2674,8 @@ def dtc_station_info(con, meta, cfg, station):
     n_new = con.execute("SELECT COUNT(*) FROM items WHERE csv = '' AND station = ? COLLATE NOCASE",
                         (station,)).fetchone()[0]
     count = {}
-    for r in dtc_refs(con, meta, station).get(station.casefold()) or []:
+    # 日時の修正を入れてある動画は、その補正で数える（「一つ前の動画の補正」で使われる値に合わせる）
+    for r in dtc_refs(con, meta, station, load_fixes(con)).get(station.casefold()) or []:
         count[r[1]] = count.get(r[1], 0) + 1
     rows = sorted(count.items(), key=lambda kv: (-kv[1], kv[0]))
     return {'station': station, 'mode': mode, 'chosen': chosen,
@@ -2203,12 +2767,16 @@ def item_detail(store, season, item_id):
         has_dtc = bool(meta.get('csv')) and col_index(meta['csv'], 'datetimecorrected') >= 0
         need_dtc = has_dtc and not it['csv'] and any(it['files'].values())
         dtc_mode = station_dtc_mode(meta, cfg['settings'], it['station'])[0]
-        refs = dtc_refs(con, meta, it['station']) if need_dtc and dtc_mode == 'prev' else {}
+        fixes = load_fixes(con) if has_dtc else {}
+        refs = dtc_refs(con, meta, it['station'], fixes) if need_dtc and dtc_mode == 'prev' else {}
         # Station ごとの日時の補正（入れ方を選ぶ欄に出す）
         dtc_station = dtc_station_info(con, meta, cfg, it['station']) if has_dtc else None
         # 一覧の DateTimeCorrected に出す値（[値, 区分]）。この動画の日時をここで読んだときや、行ごとの入力を変えたあとに、
         # 一覧の行を同じ値にそろえるために返す。足す行でなければ None
-        dtc_row = dtc_plan(con, meta, cfg, only=[it['id']])[0].get(it['id']) if need_dtc else None
+        # （CSV に行がある動画では、日時の修正で書き換える予定の値があるときだけ）
+        dtc_row = dtc_plan(con, meta, cfg, only=[it['id']])[0].get(it['id']) if has_dtc else None
+        # 日時の修正の欄（カメラの日時、いまの値、入っている補正、同じ補正を入れられる範囲）
+        dtfix = dtfix_info(con, meta, cfg, it) if has_dtc else None
     finally:
         con.close()
     used = meta['sources']
@@ -2228,6 +2796,12 @@ def item_detail(store, season, item_id):
         fdtc = {'text': text, 'origin': origin, 'mode': dtc_mode,
                 'ref': ({'stem': ref['stem'], 'offset': offset_text(ref['seconds']), 'seconds': ref['seconds'],
                          'isok': ref['isok'], 'change': ref['change']} if ref else None)}
+        if it['key'] in fixes:
+            # 日時の修正を入れてある動画: 入れ方にかかわらず、DateTime にその補正を足した値が入る
+            shifted = shifted_text(typed[0] if typed else fill[0], fixes[it['key']],
+                                   csv_meta.get('dtcfmt') or csv_meta.get('dtfmt'))
+            fdtc = {'text': shifted or 'NA', 'origin': 'fix' if shifted else 'nodt', 'mode': dtc_mode, 'ref': None,
+                    'offset': offset_text(fixes[it['key']])}
     srcs = []
     for s in used:
         if s['type'] == 'folder':
@@ -2264,6 +2838,7 @@ def item_detail(store, season, item_id):
         # CSV に行を足すときに DateTimeCorrected に入る値と、その由来（列がないか、行があるときは None）
         'fill_dtc': fdtc,
         'dtc_row': dtc_row,
+        'dtfix': dtfix,
         'dtc_station': dtc_station,
         'ref': {'src': ref[0]['id'], 'name': ref[1][0]} if ref else None,
         'header': csv_meta['header'] if csv_meta else [],
@@ -2638,7 +3213,7 @@ def csv_change_counts(store, season):
                              sorted(add_row_defaults(meta['csv'], cfg['settings'], meta['season']).items())]}
 
 
-def added_row(it, meta, settings, cols, minute_only, refs=None):
+def added_row(it, meta, settings, cols, minute_only, refs=None, fixes=None):
     """CSV に足す 1 行（列の値のリスト）、DateTime の由来、DateTimeCorrected の由来を返す。
 
     it は、埋め込みの撮影日時を読み終えたもの（ensure_embedded のあと）。cols は {見出しの小文字: 列番号}。
@@ -2646,6 +3221,8 @@ def added_row(it, meta, settings, cols, minute_only, refs=None):
     DateTimeCorrected の由来は (由来, 基準にした動画)（fill_dtc と同じ。行ごとに入力された値を使ったときは
     ('typed', None)）。DateTimeCorrected 列がなければ None。入れ方は Station ごとに決まる（station_dtc_mode）。
     refs は dtc_refs の結果（入れ方が 'prev' の Station があるときに渡す）。
+    fixes は日時の修正（{照合キー: 秒}）。修正を入れてある動画では、DateTime にその補正を足した値を入れる
+    （由来は ('fix', None)。行ごとに入力された値のほうが優先）。
     """
     csv_meta = meta['csv']
     used = meta['sources']
@@ -2678,6 +3255,10 @@ def added_row(it, meta, settings, cols, minute_only, refs=None):
         typed = set(cols.get(k.strip().casefold()) for k, v in (it['csv_fields'] or {}).items() if v)
         if i_dtc in typed:
             dtc = ('typed', None)
+        elif fixes and it['key'] in fixes and csv_meta['i_dt'] >= 0:
+            fields[i_dtc] = shifted_text(fields[csv_meta['i_dt']], fixes[it['key']],
+                                         csv_meta.get('dtcfmt') or csv_meta.get('dtfmt')) or 'NA'
+            dtc = ('fix' if fields[i_dtc] != 'NA' else 'nodt', None)
         else:
             text, how, ref = fill_dtc(it, fields[csv_meta['i_dt']] if csv_meta['i_dt'] >= 0 else '',
                                       csv_meta, station_dtc_mode(meta, settings, it['station'])[0], refs)
@@ -2749,7 +3330,9 @@ def export_csv(store, season, opts, job):
         n_na = n_unreadable = n_emb = n_mtime = 0
         prof = dt_profile(con, meta)
         minute_only = bool(prof and prof['minute_only'])
-        refs = dtc_refs(con, meta) if any(
+        fixes = load_fixes(con)
+        dtc_sets = dtc_fix_sets(con, meta, fixes)
+        refs = dtc_refs(con, meta, fixes=fixes) if any(
             station_dtc_mode(meta, settings, it['station'])[0] == 'prev' for it in to_add) else {}
         dtc_counts = {}
         embedded = reads_embedded(settings)
@@ -2763,7 +3346,7 @@ def export_csv(store, season, opts, job):
             if n % 50 == 0:
                 con.commit()
                 job.update(done=n)
-            fields, origin, dtc = added_row(it, meta, settings, cols, minute_only, refs)
+            fields, origin, dtc = added_row(it, meta, settings, cols, minute_only, refs, fixes)
             dtc_tally(dtc_counts, dtc)
             if origin == 'embedded':
                 n_emb += 1
@@ -2796,7 +3379,8 @@ def export_csv(store, season, opts, job):
         res = tm_csv.write_updated(csv_meta['path'], dst, csv_meta, meta['season'], keyfunc,
                                    remove_keys, ext_new, add_rows, removed_path, prog,
                                    marks=(i_mark, settings['mark_text'], mark_keys) if mark_keys else None,
-                                   match=season_matcher(meta))
+                                   match=season_matcher(meta),
+                                   sets={k: [dtc_row_value(csv_meta, off)] for k, off in dtc_sets.items()})
     except UnicodeEncodeError as e:
         raise ValueError('追加する行に、CSV の文字コード（%s）で表せない文字があります: %r'
                          % (csv_meta['encoding'], e.object[e.start:e.end]))
@@ -2805,8 +3389,51 @@ def export_csv(store, season, opts, job):
                 'added_mtime': n_mtime, 'minute_only': minute_only, 'source': csv_meta['path'],
                 'mark_col': header[i_mark] if i_mark >= 0 else '', 'mark_text': settings.get('mark_text', ''),
                 'mark_items': len(mark_keys), 'refreshed': refreshed,
-                'dtc': dtc_result(csv_meta, dtc_counts)})
+                'dtc': dtc_result(csv_meta, dtc_counts),
+                # 日時の修正で DateTimeCorrected を書き換えた動画の数と行数
+                'dtc_fix_items': len(dtc_sets), 'dtc_fixed': res['set']})
     return res
+
+
+def dtc_fix_sets(con, meta, fixes=None):
+    """CSV に行がある動画のうち、日時の修正で DateTimeCorrected が変わるもの。{照合キー: 補正の秒数}
+
+    修正を入れてあっても、CSV の値がすでにその日時になっている動画は入れない。
+    """
+    csv_meta = meta.get('csv') or {}
+    if csv_meta.get('i_dt', -1) < 0 or col_index(csv_meta, 'datetimecorrected') < 0:
+        return {}
+    if fixes is None:
+        fixes = load_fixes(con)
+    out = {}
+    if fixes:
+        for key, cj_text, offset in con.execute(
+                "SELECT i.key, i.csv, f.offset FROM items i JOIN dtc_fix f ON f.key = i.key WHERE i.csv != ''"):
+            cj = json.loads(cj_text)
+            vals = fixed_values(cj, csv_meta, offset)
+            # 記録してある行（3 行まで）より行が多い動画は、残りの行が違う値かもしれないので、書き換えの対象にする
+            if vals and (cj.get('n', 1) > len(cj.get('rows') or []) or not same_times(vals, cj.get('dtc') or [])):
+                out[key] = offset
+    return out
+
+
+def dtc_row_value(csv_meta, offset):
+    """CSV の書き換えで、その行の DateTimeCorrected に入れる値を決めるもの（write_updated の sets に渡す）。
+
+    その行の DateTime に補正を足した値。DateTime を日時として読めない行と、すでにその日時になっている行は変えない。
+    """
+    i_dt, i_dtc = csv_meta['i_dt'], col_index(csv_meta, 'datetimecorrected')
+    fmt = csv_meta.get('dtcfmt') or csv_meta.get('dtfmt')
+
+    def value(fields):
+        new = shifted_text(fields[i_dt] if i_dt < len(fields) else '', offset, fmt)
+        if new is None:
+            return None
+        old = fields[i_dtc] if i_dtc < len(fields) else ''
+        if old.strip() and tm_media.parse_date_text(old) == tm_media.parse_date_text(new):
+            return None
+        return new
+    return (i_dtc, tm_csv.RowValue(value))
 
 
 # ---------------------------------------------------------------- CSV に行を書き足す（実行）
@@ -2938,9 +3565,11 @@ def csv_apply(store, season, opts, job):
       flag_delete  「削除する」と判断した動画の行の DeleteFlag を TRUE にする（足す行も TRUE にする）。
                    どの保存場所にも動画がない行（失われた動画）は、「削除する」と判断してあっても変えない
       mark         CSV にしかない動画を「残す」と判断した行に、印（csvのみ）を付ける
+      fix_dtc      日時の修正（動画ごとの補正）を DateTimeCorrected に書く（既定は書く）。CSV に行がある動画では、
+                   その行の DateTime に補正を足した値に書き換える（判断の有無は問わない）。足す行にも使う
 
     行を足すだけのときは、CSV の末尾に書き足す（すでにある内容は書き換えない）。
-    すでにある行を変えるとき（DeleteFlag、印）は、控えを必ず作り、新しい CSV を別の名前で書いて、
+    すでにある行を変えるとき（DeleteFlag、印、DateTimeCorrected）は、控えを必ず作り、新しい CSV を別の名前で書いて、
     元の CSV と 1 レコードずつ見比べてから置き換える。どちらも、書いたあとに CSV を読み直して確かめる。
     次の動画の行は足さずに件数を返す。
     - 保存場所に、走査のときと同じサイズのファイルが見つからない動画
@@ -2950,6 +3579,7 @@ def csv_apply(store, season, opts, job):
     decisions = set('' if d == 'undecided' else d for d in (opts.get('decisions') or ['keep']))
     flag_delete = bool(opts.get('flag_delete'))
     do_mark = bool(opts.get('mark'))
+    do_fix = bool(opts.get('fix_dtc', True))
     cfg = store.config()
     settings = cfg['settings']
     con = store.connect(season)
@@ -3002,9 +3632,14 @@ def csv_apply(store, season, opts, job):
         mark_keys = set()    # 印を付ける動画
         changed_items = {}   # 照合キー -> (Station, ファイル名): すでにある行を変える動画
         n_no_delflag = n_lost = 0
+        # 日時の修正: fixes は動画ごとの補正、dtc_sets は、そのうち CSV の行の DateTimeCorrected が変わる動画
+        fixes = load_fixes(con) if do_fix else {}
+        dtc_sets = dtc_fix_sets(con, meta, fixes) if do_fix else {}
         for it in _iter_items(con):
             cj = it['csv']
             if cj:
+                if it['key'] in dtc_sets:
+                    changed_items[it['key']] = (it['station'], cj['file'])
                 has_video = any(it['files'].values())
                 if not has_video and not it['flags'] & F_DELETED:
                     n_lost += 1
@@ -3031,7 +3666,8 @@ def csv_apply(store, season, opts, job):
                 elsewhere += 1
         prof = dt_profile(con, meta)
         minute_only = bool(prof and prof['minute_only'])
-        refs = dtc_refs(con, meta) if any(
+        # 一つ前の動画の補正は、この書き込みで書く日時の修正を含めて求める（書いたあとの CSV に合わせる）
+        refs = dtc_refs(con, meta, fixes=fixes) if any(
             station_dtc_mode(meta, settings, it['station'])[0] == 'prev' for it in targets) else {}
         dtc_counts = {}
         i_dtc = col_index(csv_meta, 'datetimecorrected')
@@ -3067,7 +3703,7 @@ def csv_apply(store, season, opts, job):
                 if it.get('dt_unreadable'):
                     n_unreadable += 1
                     continue
-            fields, origin, dtc = added_row(it, meta, settings, cols, minute_only, refs)
+            fields, origin, dtc = added_row(it, meta, settings, cols, minute_only, refs, fixes)
             dtc_tally(dtc_counts, dtc)
             if origin == 'embedded':
                 n_emb += 1
@@ -3095,6 +3731,8 @@ def csv_apply(store, season, opts, job):
         # lost: どの保存場所にも動画がない行の動画（削除済みを除く）。行は変えずに残す
         'flag_items': len(sets), 'flagged': 0, 'added_true': 0, 'no_delflag': n_no_delflag, 'lost': n_lost,
         'mark_items': len(mark_keys), 'marked': 0, 'rewritten': False, 'record_changes': '',
+        # dtc_fix_items: 日時の修正で DateTimeCorrected を書き換える動画（CSV に行があるもの）、dtc_fixed: 書き換えた行数
+        'dtc_fix_items': len(dtc_sets), 'dtc_fixed': 0, 'dtc_fix_verified': 0, 'dtc_fix_left': 0,
         'added': 0, 'path': path, 'targets': len(targets), 'elsewhere': elsewhere,
         'changed': n_changed, 'unreadable': n_unreadable,
         # 「動画を確かめ中」にかかった秒数と、そのうち撮影日時を読むために開いた動画の本数（遅いときの手がかり）
@@ -3106,7 +3744,7 @@ def csv_apply(store, season, opts, job):
         'offline': [s['name'] for s in used if s['type'] == 'folder' and any(r in offline for r in roots(s))],
         'backup': '', 'backup_new': False, 'record': '', 'verified': 0, 'unverified': [], 'refresh_error': '',
     }
-    if not rows and not sets and not mark_keys:
+    if not rows and not sets and not mark_keys and not dtc_sets:
         return res
 
     # 3. 書ける内容かを先に確かめ、控えを作ってから書き足す
@@ -3119,11 +3757,12 @@ def csv_apply(store, season, opts, job):
     changed_msg = 'CSV が、読み込んだあとにほかのプログラムで変更されました。CSV は変更していません。もう一度実行してください。'
     if csv_changed(csv_meta):
         raise ValueError(changed_msg)
-    if sets or mark_keys:
+    if sets or mark_keys or dtc_sets:
         # すでにある行を変える: 新しい CSV を別の名前で書き、元と見比べてから置き換える
-        w = _csv_rewrite(store, meta, settings, rows, sets, mark_keys, i_mark, changed_items, res, job, changed_msg)
+        w = _csv_rewrite(store, meta, settings, rows, sets, mark_keys, i_mark, changed_items, res, job, changed_msg,
+                         dtc_sets)
         res['added_true'] = n_added_true
-        return _csv_after_write(store, season, meta, rows, added, sets, w, res, job, dtc_marks)
+        return _csv_after_write(store, season, meta, rows, added, sets, w, res, job, dtc_marks, dtc_sets, fixes)
     job.update(phase='CSV の控えを作成中', done=0, total=0)
     backup, backup_new = backup_csv(store, path, os.stat(path))
     job.update(phase='CSV に書き足し中', done=0, total=0)
@@ -3139,14 +3778,17 @@ def csv_apply(store, season, opts, job):
                 'new_mtime': w['new_mtime'],
                 'backup': backup, 'backup_new': backup_new, 'added_true': n_added_true})
     w['op'] = 'csv_add'
-    return _csv_after_write(store, season, meta, rows, added, sets, w, res, job, dtc_marks)
+    return _csv_after_write(store, season, meta, rows, added, sets, w, res, job, dtc_marks, dtc_sets, fixes)
 
 
-def _csv_rewrite(store, meta, settings, rows, sets, mark_keys, i_mark, changed_items, res, job, changed_msg):
+def _csv_rewrite(store, meta, settings, rows, sets, mark_keys, i_mark, changed_items, res, job, changed_msg,
+                 dtc_sets=None):
     """すでにある行を変える書き換え。新しい CSV を別の名前で書き、元と見比べてから置き換える。
 
     置き換えるまでは、元の CSV に触れない。途中で失敗したときは、元の CSV はそのまま。
+    dtc_sets は、日時の修正で DateTimeCorrected を書き換える動画（{照合キー: 補正の秒数}）。
     """
+    dtc_sets = dtc_sets or {}
     csv_meta = meta['csv']
     path = csv_meta['path']
     ignore_ext = meta.get('ignore_ext', True)
@@ -3173,7 +3815,16 @@ def _csv_rewrite(store, meta, settings, rows, sets, mark_keys, i_mark, changed_i
             ok.add(i_delflag)
         if key in mark_keys:
             ok.add(i_mark)
+        if key in dtc_sets:
+            ok.add(i_dtc)
         return ok
+
+    i_dtc = col_index(csv_meta, 'datetimecorrected')
+    i_dt = csv_meta.get('i_dt', -1)
+    dtc_fmt = csv_meta.get('dtcfmt') or csv_meta.get('dtfmt')
+    all_sets = {k: list(v) for k, v in sets.items()}
+    for k, off in dtc_sets.items():
+        all_sets.setdefault(k, []).append(dtc_row_value(csv_meta, off))
 
     def prog(pos, size):
         job.update(done=int(100.0 * pos / max(1, size)))
@@ -3184,7 +3835,7 @@ def _csv_rewrite(store, meta, settings, rows, sets, mark_keys, i_mark, changed_i
     try:
         job.update(phase='新しい CSV を作成中', done=0, total=100)
         w = tm_csv.write_updated(path, tmp, csv_meta, meta['season'], keyfunc, set(), {}, rows, None, prog,
-                                 (i_mark, mark_text, mark_keys) if mark_keys else None, match, sets)
+                                 (i_mark, mark_text, mark_keys) if mark_keys else None, match, all_sets)
         job.update(phase='書き換えた内容を確かめ中', done=0, total=100)
         cmp = tm_csv.compare_rewrite(path, tmp, csv_meta, allowed, prog)
         problems = []
@@ -3194,11 +3845,21 @@ def _csv_rewrite(store, meta, settings, rows, sets, mark_keys, i_mark, changed_i
             problems.append('末尾に足した行が、足すはずの行と違います')
         if len(cmp['changed']) != w['set'] + w['marked']:
             problems.append('書き換えた行の数が合いません')
-        for _n, i, old, new, _fields in cmp['changed']:
-            if i == i_delflag and new != 'TRUE':
-                problems.append('DeleteFlag が TRUE になっていない行があります')
+        n_flag = n_dtc = 0
+        for _n, i, old, new, fields in cmp['changed']:
+            if i == i_delflag:
+                n_flag += 1
+                if new != 'TRUE':
+                    problems.append('DeleteFlag が TRUE になっていない行があります')
             if i == i_mark and i != i_delflag and new != tm_csv.add_mark(old, mark_text):
                 problems.append('印の付き方が違う行があります')
+            if i == i_dtc and i_dtc >= 0:
+                # DateTimeCorrected は、その行の DateTime に、その動画の補正を足した値でなければならない
+                n_dtc += 1
+                key = keyfunc(fields[i_station], fields[i_file])[0]
+                want = shifted_text(fields[i_dt] if 0 <= i_dt < len(fields) else '', dtc_sets.get(key, 0), dtc_fmt)
+                if key not in dtc_sets or new != want:
+                    problems.append('DateTimeCorrected が、DateTime に補正を足した値になっていない行があります')
         if problems:
             raise ValueError('書き換えた CSV を元の CSV と見比べたところ、想定と違いました（%s）。'
                              'CSV は変更していません。' % '、'.join(sorted(set(problems))))
@@ -3221,7 +3882,7 @@ def _csv_rewrite(store, meta, settings, rows, sets, mark_keys, i_mark, changed_i
     res.update({'added': w['added'], 'old_size': csv_meta['size'], 'new_size': st.st_size,
                 'new_mtime': int(st.st_mtime),
                 'backup': backup, 'backup_new': backup_new, 'rewritten': True,
-                'flagged': w['set'], 'marked': w['marked']})
+                'flagged': n_flag, 'marked': w['marked'], 'dtc_fixed': n_dtc})
     # 書き換えた行の記録（どの動画の、どの列を、何から何に変えたか）
     try:
         base = os.path.splitext(os.path.basename(path))[0]
@@ -3238,20 +3899,26 @@ def _csv_rewrite(store, meta, settings, rows, sets, mark_keys, i_mark, changed_i
     except OSError as e:
         res['record_error'] = '%s' % e
     return {'op': 'csv_rewrite', 'added': w['added'], 'old_size': csv_meta['size'], 'new_size': st.st_size,
-            'new_mtime': int(st.st_mtime), 'flagged': w['set'], 'marked': w['marked']}
+            'new_mtime': int(st.st_mtime), 'flagged': n_flag, 'marked': w['marked'], 'dtc_fixed': n_dtc}
 
 
-def _csv_after_write(store, season, meta, rows, added, sets, w, res, job, dtc_marks=()):
+def _csv_after_write(store, season, meta, rows, added, sets, w, res, job, dtc_marks=(), dtc_sets=None, fixes=None):
     """CSV を書いたあとの後始末: 操作の記録、足した行の控え、読み直しての確認。
 
     ここから先で失敗しても、CSV への書き込みは済んでいるので、結果は必ず返す。
+    dtc_sets は DateTimeCorrected を書き換えた動画、fixes は使った日時の修正。CSV を読み直して、
+    修正どおりの値になった動画の修正は片付ける（書く予定の値ではなくなるので）。
     """
+    dtc_sets = dtc_sets or {}
+    fixes = fixes or {}
     csv_meta = meta['csv']
     path = csv_meta['path']
     entry = {'at': now_text(), 'op': w['op'], 'version': VERSION, 'season': meta['season'], 'csv': path,
              'old_size': w['old_size'], 'old_mtime': csv_meta['mtime'],
              'new_size': w['new_size'], 'new_mtime': w['new_mtime'], 'rows': w['added'],
              'flagged': w.get('flagged', 0), 'marked': w.get('marked', 0),
+             # 日時の修正で DateTimeCorrected を書き換えた行数（どの行を何から何に変えたかは record_changes の一覧）
+             'dtc_fixed': w.get('dtc_fixed', 0),
              'backup': res['backup'], 'backup_day': datetime.now().strftime('%Y-%m-%d'), 'record': '',
              'record_changes': res.get('record_changes', ''),
              # 足した行の DateTimeCorrected の入れ方と、由来ごとの行数
@@ -3298,9 +3965,64 @@ def _csv_after_write(store, season, meta, rows, added, sets, w, res, job, dtc_ma
         res['verified'] = sum(1 for k, _s, _f in added if k in have)
         res['unverified'] = ['%s / %s' % (s, f) for k, s, f in added if k not in have][:10]
         res['flag_verified'] = sum(1 for k in sets if have.get(k) == DF_TRUE)
+        if fixes:
+            done, left = settle_fixes(store, season, set(dtc_sets) | set(k for k, _s, _f in added), fixes)
+            res['dtc_fix_verified'] = sum(1 for k in dtc_sets if k in done)
+            res['dtc_fix_left'] = left
     except Exception as e:  # noqa: BLE001  書き込みは済んでいるので、結果は返す
         res['refresh_error'] = '%s' % e
     return res
+
+
+def _settle(con, csv_meta, keys=None, offsets=None, mark=False):
+    """CSV の値が、すでに修正どおりになっている動画を調べ、その修正の記録を消す。片付いた動画の照合キーの集合を返す。
+
+    修正（補正）を入れてある動画のうち、CSV の行の DateTimeCorrected が、DateTime に補正を足した値になっているものは、
+    書く予定の値ではなくなるので、修正の記録を消す。keys を渡すと、その動画だけを調べる。
+    offsets（{照合キー: 秒}）を渡すと、修正の記録がもうない動画も、その補正で確かめる（書いたあとの確認用）。
+    mark が真なら、その値を「同期で入れた値」として覚えておく（一覧で色を変える）。
+    """
+    csv_meta = csv_meta or {}
+    con.execute(SCHEMA_FIX)
+    now = dict(con.execute('SELECT key, offset FROM dtc_fix'))
+    cand = dict(now)
+    for k, v in (offsets or {}).items():
+        if keys is None or k in keys:
+            cand[k] = v
+    done = set()
+    if not cand:
+        return done
+    if mark:
+        con.execute(SCHEMA_ADDED)
+    at = now_text()
+    for key, cj_text in con.execute("SELECT key, csv FROM items WHERE csv != ''").fetchall():
+        if key not in cand or (keys is not None and key not in keys):
+            continue
+        cj = json.loads(cj_text)
+        vals = fixed_values(cj, csv_meta, cand[key])
+        if vals and same_times(vals, cj.get('dtc') or []):
+            done.add(key)
+            if key in now:
+                con.execute('DELETE FROM dtc_fix WHERE key = ?', (key,))
+            if mark:
+                con.execute('INSERT OR REPLACE INTO dtc_added(key, value, origin, at) VALUES(?,?,?,?)',
+                            (key, (cj.get('dtc') or vals)[0], 'fix', at))
+    return done
+
+
+def settle_fixes(store, season, keys=None, offsets=None):
+    """CSV に書いたあと（CSV を読み直したあと）に、書いた修正を片付ける。
+
+    戻り値: (CSV の値が修正どおりになっていると確かめられた動画の照合キーの集合, まだ残っている修正の数)
+    """
+    con = store.connect(season)
+    try:
+        done = _settle(con, get_meta(con).get('csv'), keys, offsets, mark=True)
+        left = con.execute('SELECT COUNT(*) FROM dtc_fix').fetchone()[0]
+        con.commit()
+    finally:
+        con.close()
+    return done, left
 
 
 def dt_check(store, season, job, limit=300):

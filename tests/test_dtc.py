@@ -134,7 +134,7 @@ def test_fill_in_later(env):
     keep_new(store)
     res = sync(store)['csv']
     assert res['added'] == 8 and res['dtc'] == {'same': 0, 'zero': 0, 'shift': 0, 'next': 0,
-                                                 'none': 0, 'nodt': 0, 'na': 8, 'typed': 0}
+                                                 'none': 0, 'nodt': 0, 'na': 8, 'typed': 0, 'fix': 0}
     rows = rows_of(t)
     for key in NEW:
         r = rows[key]
@@ -175,7 +175,7 @@ def test_apply_the_correction_of_the_previous_video(env):
 
     res = sync(store)['csv']
     assert res['added'] == 8 and res['verified'] == 8
-    assert res['dtc'] == {'same': 0, 'zero': 3, 'shift': 4, 'next': 1, 'none': 1, 'nodt': 0, 'na': 0, 'typed': 0}
+    assert res['dtc'] == {'same': 0, 'zero': 3, 'shift': 4, 'next': 1, 'none': 1, 'nodt': 0, 'na': 0, 'typed': 0, 'fix': 0}
     rows = rows_of(t)
 
     def got(st, name):
@@ -312,7 +312,7 @@ def test_the_way_is_chosen_station_by_station(env):
 
     res = sync(store)['csv']
     assert res['added'] == 8 and res['dtc'] == {'same': 2, 'zero': 0, 'shift': 3, 'next': 0, 'none': 0, 'nodt': 0,
-                                                 'na': 3, 'typed': 0}
+                                                 'na': 3, 'typed': 0, 'fix': 0}
     rows = rows_of(t)
     got = lambda st, n: tuple(rows[(st, n)][k] for k in ('DateTimeCorrected', 'DateTimeIsOk', 'DateTimeChange'))    # noqa: E731
     assert got('BSN0734', 'IMG_0005') == ('2024-01-19T17:33:00Z', 'TRUE', 'TRUE')

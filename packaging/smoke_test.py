@@ -135,6 +135,15 @@ def main():
         st2, ct, raw = call(port, 'GET', '/frame?t=%s&i=0' % av.get('token', ''))
         check(st == 200 and av.get('n', 0) > 0 and st2 == 200 and raw[:2] == b'\xff\xd8',
               'AVI（MJPEG）の 1 コマを取り出せる（%s コマ）' % av.get('n'))
+        # 野帳（Excel のブック）を読める。この試験の CSV には DateTimeCorrected 列がないので、照合は「列がない」で止まる
+        # （ブックを読めなければ、その前に「開けませんでした」などで止まる）
+        notes = os.path.join(base, 'notes', '野帳写し.xlsx')
+        fixture.write_xlsx(notes, [['Date', 'Time', 'Season', 'Station', 'Type'], ['2025/1/1', '10:00', 250101, 1, 'N']])
+        conf = get_json(port, '/api/state')[1]['config']
+        conf['settings']['notes_path'] = os.path.dirname(notes)
+        post_json(port, '/api/config', conf)
+        st, r = get_json(port, '/api/notes?season=' + S)
+        check(st == 400 and 'DateTimeCorrected の列がない' in r.get('error', ''), '野帳のブックを読める（%s）' % r.get('error', st))
         # 判断と書き出し
         post_json(port, '/api/decide', {'season': S, 'ids': [items[('BSN0001', 'IMG_0008')][0]], 'decision': 'keep'})
         st, r = post_json(port, '/api/export', {'season': S, 'kind': 'csv', 'options': {}})

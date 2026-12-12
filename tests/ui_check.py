@@ -12,12 +12,14 @@ import sys
 import tempfile
 import time
 import urllib.request
+from datetime import datetime
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 sys.path.insert(0, HERE)
 
 import fixture  # noqa: E402
+import test_notes  # noqa: E402
 import test_sync  # noqa: E402
 import tm_core  # noqa: E402
 from test_http import Client, free_port  # noqa: E402
@@ -950,6 +952,177 @@ def main():
             left = page.evaluate("TM.S.view.map(i => TM.S.rows[i]).filter(r => !TM.S.ctx.get(r.id)).map(r => r.stem)")
             check(sorted(left) == ['IMG_0009', 'IMG_0010', 'IMG_0011'], '不一致として残るのは、CSV にしかない動画と未判断の動画だけ（%s）' % left)
             page.screenshot(path=os.path.join(out, '19_after_sync.png'))
+
+            # ---------------------------------------------------------------- 0.9.0: 野帳と照合、日時の修正、正とするファイルの一括選択
+            nt = test_notes.build(os.path.join(base, 'notes'))
+            NS = test_notes.S
+            # サイズ違いの動画（正とするファイルをまとめて選ぶ）。更新日時は、その Station の動画の並びに合うようにする
+            extra = [('BSN0870', 'IMG_0101', 5000, 3000, datetime(2024, 1, 31, 10, 21)),
+                     ('BSN0870', 'IMG_0102', 2000, 6000, datetime(2024, 1, 31, 10, 22)),
+                     ('BSN0870', 'IMG_0103', 4000, 4100, datetime(2024, 1, 31, 10, 23)),
+                     ('BSN0762', 'IMG_0201', 7000, 3000, datetime(2017, 2, 11, 7, 0))]
+            for st, name, a_, b_, when in extra:
+                for root, size in ((nt['hdd'], a_), (nt['nas'], b_)):
+                    fp = os.path.join(root, NS, st, name + '.AVI')
+                    fixture.put(fp, b'x' * size)
+                    os.utime(fp, (when.timestamp(), when.timestamp()))
+            conf = c.get('/api/state')[1]['config']
+            conf['sources'] = [{'id': 'hdd', 'name': 'HDD', 'type': 'folder', 'path': nt['hdd'], 'enabled': True},
+                               {'id': 'nas', 'name': 'NAS', 'type': 'folder', 'path': nt['nas'], 'enabled': True},
+                               {'id': 'csv', 'name': 'CSV', 'type': 'csv', 'path': nt['csv'], 'enabled': True}]
+            conf['settings'].update({'notes_path': os.path.dirname(nt['notes']), 'dt_source': 'mtime', 'dtc_mode': 'same',
+                                     'autoplay': False})
+            check(c.post('/api/config', conf)[0] == 200, '野帳の場所（フォルダでもよい）を設定に保存できる')
+            c.post('/api/scan', {'season': NS})
+            c.wait_job()
+            page.evaluate("localStorage.setItem('tm.season', '%s')" % NS)
+            page.goto(url)
+            page.wait_for_selector('.row')
+            page.wait_for_timeout(400)
+            cellof = "([st, stem]) => { const r = TM.S.rows.find(x => TM.S.data.stations[x.st] === st && x.stem === stem); return [r.dtc, r.nw]; }"
+            # 野帳と照合
+            page.click('#btnNotes')
+            page.wait_for_selector('.ntable')
+            ntext = page.inner_text('#modalBox')
+            check('合っている 2' in page.inner_text('.ntsum') and '確認が必要 2' in page.inner_text('.ntsum')
+                  and '野帳で照らせない 2' in page.inner_text('.ntsum'), '野帳と照らした結果が、Station の数で出る（%s）' % page.inner_text('.ntsum').replace('\n', ' '))
+            check('2023/10/10 12:17' in ntext and '2024/02/01 12:39' in ntext and 'BSN0734' in ntext
+                  and '最初の動画が、設置の日時と合いません' in ntext, '設置と回収の日時、食い違いが Station ごとに出る')
+            check('BSN0870' not in ntext and 'BSN0513' in ntext and 'SD カード（999）' in ntext,
+                  '合っている Station は、はじめは出さない（気になる点がある Station は出す）')
+            check('動画も CSV の行もない Station が 1 個あります: 610' in ntext, '野帳にあって動画がない Station を知らせる')
+            picked = page.evaluate("[...document.querySelectorAll('.nprop input[data-pick]')].map(x => [x.closest('.nprop').classList.contains('rough'), x.checked])")
+            check(picked == [[False, True], [True, False]], '確かな提案にははじめからチェックが付き、おおよその提案は選ばせる（%s）' % picked)
+            check('+2473 日 12:17:00' in page.inner_text('.nprop >> nth=0') and '2023/10/10 12:19 から 2024/02/01 12:37' in page.inner_text('.nprop >> nth=0'),
+                  '時計を合わせていないカメラには、初期値の 0 時を設置の日時に合わせる補正を提案する')
+            check('選んだ 1 件の提案を入れる（6 本）' in page.inner_text('#ntFoot'), '入れる提案の件数と本数が、ボタンに出る')
+            page.screenshot(path=os.path.join(out, '20_notes.png'), full_page=True)
+            # 正しい日時を書き換えると、補正が変わる
+            anchor = page.locator('.nprop input[data-time]').first
+            anchor.fill('2023/10/10 12:20')
+            check('+2473 日 12:20:00' in page.inner_text('.nprop >> nth=0') and '2023/10/10 12:22 から' in page.inner_text('.nprop >> nth=0'),
+                  '提案の「正しい日時」を書き換えると、補正と補正後の値が変わる')
+            anchor.fill('10/10 12:20')
+            check('の形で入れてください' in page.inner_text('.nprop >> nth=0') and page.is_disabled('#ntApply'), '読めない日時では、入れられない')
+            anchor.fill('2023/10/10 12:17')
+            page.click('#ntApply')
+            page.wait_for_function("document.getElementById('toast').textContent.includes('日時の修正を入れました')")
+            check('1 Station の 6 本に、日時の修正を入れました' in page.inner_text('#toast'), '提案を入れると、本数を知らせる')
+            page.wait_for_function("!document.querySelector('#modalBox').innerText.includes('BSN0734')")
+            got = [page.evaluate(cellof, ['BSN0734', n]) for n in ('IMG_0001', 'IMG_0003', 'IMG_0005')]
+            check(got == [['2023-10-10T12:19:00Z', 4], ['2024-01-17T17:52:00Z', 1], ['2024-02-01T12:07:00Z / 2024-02-01T12:08:00Z', 4]],
+                  '入れた補正が、一覧の値になる（CSV に行がある動画は書き換える値、ない動画はこれから入る値: %s）' % got)
+            check(page.is_enabled('#btnUndo') and open(nt['csv'], encoding='cp932').read().count('2023-10-10T12:19:00Z') == 0,
+                  '提案を入れても、CSV はまだ変わらない（元に戻せる）')
+            # Station の名前を押すと、一覧がその Station の動画になる
+            page.click('button[data-goto="BSN0762"]')
+            page.wait_for_selector('#dtfix')
+            page.wait_for_timeout(300)
+            check(page.is_hidden('#modal') and page.evaluate("TM.S.view.length") == 7 and not page.is_checked('#fMismatch')
+                  and page.evaluate("TM.S.data.stations[TM.S.filt.station]") == 'BSN0762', 'Station の名前から、その Station の動画の一覧へ移れる')
+            # 日時の修正（手動）
+            page.click('.row .fn >> text=IMG_0005')
+            page.wait_for_function("TM.S.detail && TM.S.detail.stem === 'IMG_0005' && !document.getElementById('detail').classList.contains('stale')")
+            page.wait_for_timeout(200)
+            ftext = page.inner_text('#dtfix')
+            check('日時の修正（BSN0762）' in ftext and '2017-01-20T04:00:00Z' in ftext and page.input_value('#fixTime') == '2017/01/20 04:00'
+                  and '途中で 1 回戻っています' in ftext and 'IMG_0004 から IMG_0201' in ftext,
+                  '詳細に日時の修正の欄があり、カメラの日時と、時計が戻った区間が出る')
+            page.fill('#fixTime', '2024/01/11 09:30')
+            btns = page.evaluate("[...document.querySelectorAll('.fixbtns button')].map(b => b.textContent + (b.disabled ? ' x' : ''))")
+            check(page.inner_text('#fixOff') == '補正 +2547 日 5:30:00'
+                  and btns == ['この動画だけ', 'この動画以降（3 本）', 'この動画以前（2 本）', 'この区間すべて（4 本）'],
+                  '正しい日時を入れると、補正と、入れる範囲の本数が出る（%s）' % btns)
+            page.uncheck('#fixStop')
+            btns = page.evaluate("[...document.querySelectorAll('.fixbtns button')].map(b => b.textContent)")
+            check(btns == ['この動画だけ', 'この動画以降（3 本）', 'この動画以前（5 本）', 'Station すべて（7 本）'], '時計が戻ったところを越える範囲も選べる（%s）' % btns)
+            page.check('#fixStop')
+            page.fill('#fixTime', 'きのう')
+            check(page.evaluate("[...document.querySelectorAll('.fixbtns button')].every(b => b.disabled)") and 'の形で入れてください' in page.inner_text('#fixOff'),
+                  '読めない日時では、ボタンを押せない')
+            page.fill('#fixTime', '2024/01/11 09:30')
+            page.click('button[data-fix="before"]')
+            page.wait_for_function("document.getElementById('toast').textContent.includes('補正 +2547 日 5:30:00 を入れました')")
+            check('BSN0762 の 2 本（IMG_0004 から IMG_0005）' in page.inner_text('#toast'), '「この動画以前」で、時計が戻ったところまでの動画に同じ補正が入る')
+            got = [page.evaluate(cellof, ['BSN0762', n]) for n in ('IMG_0003', 'IMG_0004', 'IMG_0005', 'IMG_0006')]
+            check(got == [['2023-12-24T22:30:00Z', 0], ['2023-12-23T05:35:00Z', 4], ['2024-01-11T09:30:00Z', 4], ['2017-02-10T09:00:00Z', 0]],
+                  '補正を入れた動画だけ、一覧の値が変わる（%s）' % got)
+            cls = page.evaluate("(() => { const i = TM.S.view.findIndex(k => TM.S.rows[k].stem === 'IMG_0005'); const el = document.querySelector('.row[data-v=\"' + i + '\"] .dtc'); return [el.className, getComputedStyle(el).fontWeight]; })()")
+            check(cls[0] == 'dtc plan fix' and int(cls[1]) >= 600, '書き換える値は、青い斜めの太い字で出る（%s）' % cls)
+            page.wait_for_function("document.querySelector('#dtfix') && document.querySelector('#dtfix').innerText.includes('同期で書く値')")
+            ftext = page.inner_text('#dtfix')
+            check('いまの CSV の値' in ftext and '2024-01-11T09:30:00Z' in ftext and 'この動画の修正を取り消す' in ftext
+                  and 'BSN0762 の修正をすべて取り消す（2 本）' in ftext, '修正を入れた動画の詳細に、いまの CSV の値と、同期で書く値が出る')
+            page.screenshot(path=os.path.join(out, '21_dtfix.png'))
+            page.click('#btnUndo')
+            page.wait_for_function("document.getElementById('toast').textContent.includes('日時の修正を元に戻しました')")
+            got = [page.evaluate(cellof, ['BSN0762', n]) for n in ('IMG_0004', 'IMG_0005')]
+            check(got == [['2017-01-01T00:05:00Z', 0], ['2017-01-20T04:00:00Z', 0]], '「元に戻す」で、入れた補正が消える（%s）' % got)
+            # 正とするファイルをまとめて選ぶ
+            page.click('#stationList .st[data-st="-1"]')
+            page.check('#fMismatch')
+            page.wait_for_timeout(300)
+            pk = "TM.S.rows.filter(r => r.flags & 12).map(r => r.stem + ':' + r.pk)"
+            page.select_option('#bulkPick', 'largest')
+            page.wait_for_selector('#modalBox button.primary')
+            msg = page.inner_text('#modalBox')
+            check('サイズ違いと場所内の重複の 4 本（2 Station）' in msg and '「サイズが大きいほう」を正とします' in msg,
+                  'いくつもの Station にまたがるときは、確かめてから選ぶ（%s）' % msg.split('\n')[0])
+            page.click('#modalBox button.primary')
+            page.wait_for_function("document.getElementById('toast').textContent.includes('正としました')")
+            got = page.evaluate(pk)
+            check(got == ['IMG_0201:0', 'IMG_0101:0', 'IMG_0102:1', 'IMG_0103:1'] and page.locator('.cell .pk').count() == 4
+                  and page.input_value('#bulkPick') == '', 'サイズが大きいほうを、まとめて正とできる。選んだ保存場所に「正」の印が出る（%s）' % got)
+            saved = sorted(a[12] for a in c.get('/api/items?season=' + NS)[1]['items'] if a[4] & 12)
+            check(saved == [0, 0, 1, 1], 'まとめて選んだ「正とするファイル」が保存される（%s）' % saved)
+            page.screenshot(path=os.path.join(out, '22_bulk_pick.png'))
+            page.click('#stationList .st >> text=BSN0870')
+            page.wait_for_timeout(300)
+            page.select_option('#bulkPick', 'src:hdd')
+            page.wait_for_function("document.getElementById('toast').textContent.includes('「HDD のファイル」を正としました')")
+            got = page.evaluate(pk)
+            check(page.is_hidden('#modal') and got == ['IMG_0201:0', 'IMG_0101:0', 'IMG_0102:0', 'IMG_0103:0']
+                  and '2 本で「HDD のファイル」を正としました（すでに同じ選択の 1 本はそのまま）' in page.inner_text('#toast'),
+                  '1 つの Station の中なら、確認なしで保存場所を正とできる（%s）' % got)
+            page.click('#btnUndo')
+            page.wait_for_function("document.getElementById('toast').textContent.includes('元に戻しました')")
+            check(page.evaluate(pk) == ['IMG_0201:0', 'IMG_0101:0', 'IMG_0102:1', 'IMG_0103:1'], '「元に戻す」で、まとめて選ぶ前の選択に戻る')
+            page.click('#stationList .st[data-st="-1"]')
+            # 設定の窓に、野帳の場所がある
+            page.click('#btnSettings')
+            page.wait_for_selector('#setNotes')
+            check(page.input_value('#setNotes') == os.path.dirname(nt['notes']) and page.input_value('#setNotesType') == '', '設定の窓に、野帳の場所と Type の欄がある')
+            page.click('#modalBox [data-act="cancel"]')
+            # 同期で、日時の修正を CSV に書く
+            page.click('#btnExport')
+            page.wait_for_selector('#syDtfix')
+            box = page.inner_text('#exSyncBox')
+            check(page.is_checked('#syDtfix') and 'すでにある行 4 本（5 行、1 Station）、これから行を足す動画 2 本' in box
+                  and 'BSN0734 の +2473 日 12:17:00 が 4 本' in box and '日時の修正で DateTimeCorrected を書き換える 4 本（5 行）' in page.inner_text('#syCsvN'),
+                  '同期の窓に、日時の修正で書き換える本数と内訳が出る')
+            page.click('button[data-ex="sync"]')
+            page.wait_for_selector('#exSyncConfirm')
+            check('日時の修正: すでにある行 4 本（5 行、1 Station）' in page.inner_text('#exSyncConfirm') and '5 行を書き換えます' in page.inner_text('#exSyncConfirm'),
+                  '同期の確認に、日時の修正で書き換える行数が出る')
+            page.click('button[data-ex="sync-go"]')
+            page.wait_for_function("document.getElementById('exSyncOut').innerText.includes('同期が終わりました')", timeout=60000)
+            outt = page.inner_text('#exSyncOut')
+            check('日時の修正: 4 本（5 行）の DateTimeCorrected を書き換えました' in outt and '日時の修正どおりになっていない' not in outt
+                  and 'CSV で書き換えた行の記録' in outt and '書き込む前の CSV の控え' in outt, '同期の結果に、書き換えた行数と、控え、書き換えた行の記録が出る')
+            body = open(nt['csv'], encoding='cp932').read()
+            check(',BSN0734,IMG_0001.AVI,2017-01-01T00:02:00Z,2023-10-10T12:19:00Z,' in body
+                  and ',BSN0734,IMG_0005.AVI,2017-04-24T23:51:00Z,2024-02-01T12:08:00Z,' in body
+                  and ',BSN0762,IMG_0004.AVI,2017-01-01T00:05:00Z,2017-01-01T00:05:00Z,' in body,
+                  'CSV の DateTimeCorrected が、行ごとの DateTime に補正を足した値になる（DateTime と、ほかの Station は変わらない）')
+            page.screenshot(path=os.path.join(out, '23_sync_dtfix.png'), full_page=True)
+            page.keyboard.press('Escape')
+            page.wait_for_function("TM.S.rows.some(r => r.nw === 2)")
+            got = page.evaluate(cellof, ['BSN0734', 'IMG_0001'])
+            check(got == ['2023-10-10T12:19:00Z', 2], '書き終えた値は、同期で入れた値として出る（%s）' % got)
+            page.click('#btnNotes')
+            page.wait_for_selector('.ntsum')
+            check('合っている 3' in page.inner_text('.ntsum') and '確認が必要 1' in page.inner_text('.ntsum'), '書いたあとに照らし直すと、合っている Station が増える')
+            page.keyboard.press('Escape')
             # この節の試験用の動画は再生できないデータなので、読み込みの失敗は数えない
             logs[n_logs:] = [ln for ln in logs[n_logs:] if 'Failed to load resource' not in ln and not ln.startswith('http ')]
             for ln in logs:

@@ -362,3 +362,45 @@ table.grid td.act button { padding: 2px 7px; }
 #dtcStation .dtcsel { flex-direction: column; align-items: flex-start; display: flex; gap: 3px; margin: 4px 0; }
 #dtcStation select { max-width: 100%; }
 #dtcStation .setrow.hint { margin: 6px 0 0; }
+
+/* 日時の修正で、すでにある CSV の値を書き換える値（青い斜めの字を、太くする） */
+.row .dtc.fix { font-weight: 700; }
+/* 一覧: 「正とするファイル」に選んだ保存場所の印 */
+.cell .pk { flex: none; width: 15px; height: 15px; margin: 0 -3px; border-radius: 3px; background: var(--moss); color: #fff; font-size: 10.5px; line-height: 15px; text-align: center; }
+#bulkPick { padding: 3px 4px; width: 104px; }
+#dtfix .kv dt { white-space: nowrap; }
+
+/* 詳細欄: 日時の修正 */
+#dtfix .fixv { color: var(--newdt); font-weight: 700; }
+.fixin { display: flex; align-items: center; gap: 8px; margin-top: 8px; flex-wrap: wrap; }
+.fixin label { color: var(--muted); font-size: 12px; flex: none; }
+.fixin input { width: 150px; padding: 3px 6px; font-variant-numeric: tabular-nums; }
+.fixin span { font-size: 12px; font-variant-numeric: tabular-nums; }
+.bad { color: var(--brick); }
+.fixbtns { display: grid; grid-template-columns: 1fr 1fr; gap: 5px; margin-top: 6px; }
+.fixbtns button { padding: 4px 6px; font-size: 12px; }
+#dtfix .setrow.hint { margin: 6px 0 0; }
+
+/* 野帳と照合の窓 */
+#modalBox.wide { width: min(1120px, 100%); }
+.ntsum { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin: 10px 0 6px; }
+.ntsum label { margin-left: auto; display: inline-flex; align-items: center; gap: 5px; }
+.ntsum input { accent-color: var(--moss); }
+.ntable td { font-variant-numeric: tabular-nums; vertical-align: top; }
+.ntable small { display: block; color: var(--muted); font-size: 11px; }
+.ntable tbody.nst tr:first-child td { border-bottom: 0; padding-top: 7px; }
+.ntable tr.nsub td { padding-top: 0; padding-bottom: 8px; }
+.ntable tbody.nst:hover { background: #f8faf8; }
+.ntable .tag + .tag { margin-left: 4px; }
+.tag.fixed { background: #e3ecfa; color: var(--newdt); }
+.nissue { color: var(--brick); font-size: 12px; }
+.nprop { margin-top: 5px; padding: 5px 8px; border-left: 3px solid var(--newdt); background: #f3f6fc; border-radius: 0 5px 5px 0; }
+.nprop.rough { border-left-color: var(--amber); background: #fdf7e9; }
+.nprop.still { border-left-color: var(--line); background: none; color: var(--muted); font-size: 12px; padding: 1px 8px; }
+.nprop label { display: inline-flex; align-items: center; gap: 6px; font-weight: 700; cursor: pointer; }
+.nprop input[type="checkbox"] { accent-color: var(--moss); margin: 0; }
+.nprop .nwhat { font-size: 12px; margin: 2px 0 0 21px; }
+.nprop .nanchor { margin-right: 12px; }
+table.grid .nprop .nanchor input[type="text"] { width: 140px; padding: 1px 5px; font-variant-numeric: tabular-nums; }
+.nissue.note { color: var(--amber); }
+.ntsum .tag.ok, .ntable .tag.ok { background: var(--moss-tint); color: var(--moss-dark); padding-left: 5px; }

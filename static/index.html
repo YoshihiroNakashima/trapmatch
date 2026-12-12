@@ -18,6 +18,7 @@
   <button id="btnScan" class="primary">走査</button>
   <span id="scanInfo" class="muted"></span>
   <div class="spacer"></div>
+  <button id="btnNotes" title="野帳に記録した設置と回収の日時と、動画の日時を照らします。食い違う Station には、補正を提案します">野帳と照合</button>
   <button id="btnSummary">集計</button>
   <button id="btnExport">書き出しと実行</button>
   <button id="btnSettings">保存場所と設定</button>
@@ -63,6 +64,7 @@
       <button data-bulk="d">削除する</button>
       <button data-bulk="e">例外</button>
       <button data-bulk="">未判断</button>
+      <select id="bulkPick" title="サイズ違い、場所内の重複の動画について、正とするファイルをまとめて選びます（表示中の動画か、選択した動画が対象）"><option value="">正を選ぶ</option></select>
       <button id="btnUndo" disabled>元に戻す</button>
     </div>
     <div id="thead"></div>

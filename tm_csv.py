@@ -385,6 +385,17 @@ def append_fields(raw, delim, ncols, values, quote_all=False):
             + delim.join(cell_text(v, delim, quote_all) for v in values) + eol)
 
 
+class RowValue(object):
+    """write_updated の sets に、値の代わりに渡す: その行の列の値のリストから、新しい値を決める関数。
+
+    ほかの列の値から決まる値（DateTime に補正を足した DateTimeCorrected など）を書くときに使う。
+    関数が None を返した行は、変えない。
+    """
+
+    def __init__(self, fn):
+        self.fn = fn
+
+
 def write_updated(src, dst, meta, season, keyfunc, remove_keys, ext_new, add_rows,
                   removed_path=None, progress=None, marks=None, match=None, sets=None, add_cols=None):
     """src を読みながら、変更を反映した CSV を dst に書く。
@@ -396,7 +407,8 @@ def write_updated(src, dst, meta, season, keyfunc, remove_keys, ext_new, add_row
     match:       Season 列の値がこの Season のものかを決める関数（read_season と同じ）
     sets:        照合キー -> [(列番号, 値)]。その動画の行の、その列を値に書き換える（DeleteFlag を TRUE にするなど）。
                  すでにその値（大文字と小文字は区別しない）の行は変えない。
-                 値の代わりに関数を渡すと、いまの値から新しい値を決める（関数(いまの値) -> 新しい値）
+                 値の代わりに関数を渡すと、いまの値から新しい値を決める（関数(いまの値) -> 新しい値）。
+                 RowValue を渡すと、その行の列の値のリストから決める（None なら、その行は変えない）
     add_cols:    見出しの右端に足す列名のリスト。すべてのレコードの右端に、空欄の列を足す。
                  足した列の番号（元の列数から順）を sets で指定した行には、その値を入れる。
                  空の行はそのままにする。見出しより列の多いレコードがあれば、ValueError（書かない）
@@ -513,7 +525,12 @@ def _write_updated(src, dst, meta, season_cf, keyfunc, remove_keys, ext_new, add
                                 continue
                             if len(fields) <= i_set:
                                 fields += [''] * (i_set + 1 - len(fields))
-                            if callable(val):
+                            if isinstance(val, RowValue):
+                                val = val.fn(fields)
+                                if val is None:
+                                    n_set_kept += 1
+                                    continue
+                            elif callable(val):
                                 val = val(fields[i_set])
                             if fields[i_set].strip().casefold() == val.casefold():
                                 n_set_kept += 1

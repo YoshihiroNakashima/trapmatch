@@ -446,8 +446,9 @@ def test_sync_needs_confirmation_and_can_be_cancelled(server, tmp_path_factory):
     c.post('/api/scan', {'season': S})
     assert c.wait_job()['state'] == 'done'
     items, p = ids(c)
-    # 一覧の各行に、Species、DeleteFlag、DateTimeCorrected と、その値の区分（新しく入る値か）が付く
-    assert len(items[('BSN0001', 'IMG_0001')]) == 12
+    # 一覧の各行に、Species、DeleteFlag、DateTimeCorrected と、その値の区分（新しく入る値か）、
+    # 正とするファイルに選んだ保存場所（選んでいなければ -1）が付く
+    assert len(items[('BSN0001', 'IMG_0001')]) == 13 and items[('BSN0001', 'IMG_0001')][12] == -1
     assert not p['csv']['has_dtc'] and items[('BSN0001', 'IMG_0001')][10] == ''
     assert p['csv']['has_species'] and not p['csv']['has_delflag'] and p['sources'][0]['paths'] == [tree['hdd']]
     i7, i8 = items[('BSN0001', 'IMG_0007')][0], items[('BSN0001', 'IMG_0008')][0]

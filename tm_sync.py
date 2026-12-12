@@ -410,6 +410,25 @@ def csv_counts(store, season, undecided_rows=False, mark=True):
         out['mark_col'] = csv_meta['header'][i_mark] if i_mark >= 0 else ''
         # 足す行の DateTimeCorrected: いまの入れ方と、「一つ前の動画の補正を適用」にしたときの内訳
         out['dtc'] = tm_core.dtc_preview(con, meta, cfg['settings'])
+        # 日時の修正: DateTimeCorrected を書き換える動画（CSV に行があるもの）の数と行数、その Station の数。
+        # new は、行を足す動画に入っている修正の数
+        fixes = tm_core.load_fixes(con)
+        sets = tm_core.dtc_fix_sets(con, meta, fixes)
+        fix = {'items': len(sets), 'rows': 0, 'stations': 0, 'new': 0, 'by': []}
+        if fixes:
+            by = {}
+            for key, station, csv_json in con.execute('SELECT key, station, csv FROM items'):
+                if key in sets:
+                    fix['rows'] += json.loads(csv_json).get('n', 1)
+                    by.setdefault(station, {})[sets[key]] = by.setdefault(station, {}).get(sets[key], 0) + 1
+                elif not csv_json and key in fixes:
+                    fix['new'] += 1
+            fix['stations'] = len(by)
+            lines = sorted(((st, off, n) for st, d in by.items() for off, n in d.items()),
+                           key=lambda x: (tm_core.natural_key(x[0]), x[1]))
+            fix['by'] = [[st, tm_core.offset_text(off), n] for st, off, n in lines[:12]]
+            fix['by_more'] = max(0, len(lines) - 12)
+        out['dtfix'] = fix
         return out
     finally:
         con.close()
@@ -725,7 +744,8 @@ def run_sync(store, season, opts, job):
     if do_csv and meta.get('csv'):
         decisions = ['keep', 'delete'] + (['undecided'] if opts.get('undecided_rows') else [])
         res['csv'] = tm_core.csv_apply(store, season, {'basis': 'any', 'decisions': decisions, 'flag_delete': True,
-                                                       'mark': bool(opts.get('mark', True))}, job)
+                                                       'mark': bool(opts.get('mark', True)),
+                                                       'fix_dtc': bool(opts.get('dtfix', True))}, job)
 
     # 「削除する」動画を元のフォルダから消すのは、CSV にその記録（行があり、DeleteFlag が TRUE）が入ってからにする。
     # CSV を更新しなかったとき、行を足せなかったとき（動画を読めなかったなど）は、その動画を移さない

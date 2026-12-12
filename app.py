@@ -544,6 +544,59 @@ def p_memo(h, q):
     h.send_json(r)
 
 
+def p_dtfix(h, q):
+    """日時の修正（動画ごとの補正）を入れる、取り消す、元に戻す。CSV は変えない（同期のときに書く）。
+
+    time があれば、その動画の正しい日時として補正を決め、scope（one / after / before / all）の範囲の、
+    同じ Station の動画に入れる（stop が真なら、カメラの日時が戻るところを越えない）。
+    clear（one / all）があれば、入れてある修正を取り消す。pairs（[[番号, 補正か null]]）があれば、その状態に戻す。
+    """
+    body = h.read_json()
+    season = (body.get('season') or '').strip()
+    _not_while_scanning(season)
+    try:
+        if 'pairs' in body:
+            r = tm_core.restore_dtc_fixes(APP.store, season, [
+                (int(i), None if off is None else int(off)) for i, off in body['pairs']])
+        elif body.get('clear') in ('one', 'all'):
+            r = tm_core.clear_dtc_fix(APP.store, season, int(body.get('id', 0)), body['clear'])
+        else:
+            r = tm_core.set_dtc_fix(APP.store, season, int(body.get('id', 0)), str(body.get('time') or ''),
+                                    str(body.get('scope') or 'one'), body.get('stop') is not False)
+    except KeyError as e:
+        raise HttpError(404, e.args[0])
+    h.send_json(r)
+
+
+def p_pick(h, q):
+    """「正とするファイル」を、決め方（rule）に従ってまとめて選ぶ。pairs（[[番号, 選択]]）があれば、その状態に戻す。"""
+    body = h.read_json()
+    season = (body.get('season') or '').strip()
+    _not_while_scanning(season)
+    if 'pairs' in body:
+        h.send_json(tm_core.restore_picks(APP.store, season, [(int(i), str(p or '')) for i, p in body['pairs']]))
+        return
+    h.send_json(tm_core.set_picks(APP.store, season, [int(i) for i in body.get('ids') or []],
+                                  str(body.get('rule') or '')))
+
+
+def g_notes(h, q):
+    """動画の日時を、野帳の設置と回収の日時に照らした結果（何も変えない）。"""
+    season = _season(q)
+    _not_while_scanning(season)
+    h.send_json(tm_core.notes_check(APP.store, season))
+
+
+def p_notes(h, q):
+    """野帳からの提案（picks: [{first_id, last_id, offset}]）を、日時の修正として入れる。"""
+    body = h.read_json()
+    season = (body.get('season') or '').strip()
+    _not_while_scanning(season)
+    picks = [{'first_id': int(p['first_id']), 'last_id': int(p['last_id']), 'offset': int(p['offset'])}
+             for p in body.get('picks') or []]
+    h.send_json(tm_core.notes_apply(APP.store, season, picks))
+
+
 def p_dtc(h, q):
     """足す行の DateTimeCorrected の入れ方を、Station ごとに決める。
 
@@ -671,12 +724,14 @@ def p_quit(h, q):
 GET_ROUTES = {
     '/api/ping': g_ping, '/api/state': g_state, '/api/seasons': g_seasons, '/api/job': g_job,
     '/api/items': g_items, '/api/item': g_item, '/api/browse': g_browse, '/api/avinfo': g_avinfo,
+    '/api/notes': g_notes,
     '/media': g_media, '/frame': g_frame, '/transcode': g_transcode,
 }
 POST_ROUTES = {
     '/api/config': p_config, '/api/scan': p_scan, '/api/decide': p_decide, '/api/field': p_field,
     '/api/open': p_open, '/api/openpath': p_openpath, '/api/export': p_export, '/api/quit': p_quit,
-    '/api/cancel': p_cancel, '/api/memo': p_memo, '/api/dtc': p_dtc,
+    '/api/cancel': p_cancel, '/api/memo': p_memo, '/api/dtc': p_dtc, '/api/dtfix': p_dtfix,
+    '/api/pick': p_pick, '/api/notes': p_notes,
 }
 
 

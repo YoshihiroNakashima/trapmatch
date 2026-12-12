@@ -179,3 +179,91 @@ def build(base, real_videos=True):
         f.write('\r\n'.join(lines) + '\r\n')
     return {'hdd': hdd, 'nas': nas, 'csv': csv_path, 'season': SEASON, 'avi': avi_plain,
             'frames': frames}
+
+
+def write_xlsx(path, rows, phonetic=()):
+    """試験用の Excel のブック（1 枚のシート）を書く。
+
+    rows は行のリスト。セルの値は、None（空）、文字列、数値、datetime.date（Excel の日付の数値にする）、
+    datetime.time（1 日を 1 とする小数にする）、('inline', 文字列)（セルの中に直接書く文字列）。
+    文字列は共有文字列の表に入れる。phonetic に入っている文字列には、ふりがなを付ける（読むときに無視されること）。
+    """
+    import datetime as _dt
+    import zipfile
+    from xml.sax.saxutils import escape
+
+    strings, index = [], {}
+
+    def col(n):
+        s = ''
+        n += 1
+        while n:
+            n, r = divmod(n - 1, 26)
+            s = chr(65 + r) + s
+        return s
+
+    body = []
+    for r, row in enumerate(rows, 1):
+        cells = []
+        for c, v in enumerate(row):
+            ref = '%s%d' % (col(c), r)
+            if v is None:
+                continue
+            if isinstance(v, tuple) and v[0] == 'inline':
+                cells.append('<c r="%s" t="inlineStr"><is><t>%s</t></is></c>' % (ref, escape(v[1])))
+            elif isinstance(v, str):
+                if v not in index:
+                    index[v] = len(strings)
+                    strings.append(v)
+                cells.append('<c r="%s" t="s"><v>%d</v></c>' % (ref, index[v]))
+            elif isinstance(v, _dt.datetime):
+                raise ValueError('日付と時刻は、別のセルに入れる')
+            elif isinstance(v, _dt.date):
+                cells.append('<c r="%s"><v>%d</v></c>' % (ref, (v - _dt.date(1899, 12, 30)).days))
+            elif isinstance(v, _dt.time):
+                cells.append('<c r="%s"><v>%r</v></c>' % (ref, (v.hour * 3600 + v.minute * 60 + v.second) / 86400.0))
+            else:
+                cells.append('<c r="%s"><v>%r</v></c>' % (ref, v))
+        body.append('<row r="%d">%s</row>' % (r, ''.join(cells)))
+    ns = 'http://schemas.openxmlformats.org/spreadsheetml/2006/main'
+    rel = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships'
+    sst = []
+    for text in strings:
+        if text in phonetic:
+            sst.append('<si><t>%s</t><rPh sb="0" eb="1"><t>フリガナ</t></rPh><phoneticPr fontId="1"/></si>' % escape(text))
+        else:
+            sst.append('<si><t xml:space="preserve">%s</t></si>' % escape(text))
+    parts = {
+        '[Content_Types].xml': (
+            '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+            '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+            '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+            '<Default Extension="xml" ContentType="application/xml"/>'
+            '<Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>'
+            '<Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>'
+            '<Override PartName="/xl/sharedStrings.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sharedStrings+xml"/>'
+            '</Types>'),
+        '_rels/.rels': (
+            '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+            '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+            '<Relationship Id="rId1" Type="%s/officeDocument" Target="xl/workbook.xml"/></Relationships>' % rel),
+        'xl/workbook.xml': (
+            '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+            '<workbook xmlns="%s" xmlns:r="%s"><workbookPr/><sheets>'
+            '<sheet name="Sheet1" sheetId="1" r:id="rId1"/></sheets></workbook>' % (ns, rel)),
+        'xl/_rels/workbook.xml.rels': (
+            '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+            '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+            '<Relationship Id="rId1" Type="%s/worksheet" Target="worksheets/sheet1.xml"/>'
+            '<Relationship Id="rId2" Type="%s/sharedStrings" Target="sharedStrings.xml"/></Relationships>' % (rel, rel)),
+        'xl/worksheets/sheet1.xml': (
+            '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+            '<worksheet xmlns="%s"><sheetData>%s</sheetData></worksheet>' % (ns, ''.join(body))),
+        'xl/sharedStrings.xml': (
+            '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+            '<sst xmlns="%s" count="%d" uniqueCount="%d">%s</sst>' % (ns, len(strings), len(strings), ''.join(sst))),
+    }
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with zipfile.ZipFile(path, 'w', zipfile.ZIP_DEFLATED) as z:
+        for name, text in parts.items():
+            z.writestr(name, text.encode('utf-8'))
