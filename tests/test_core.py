@@ -1340,3 +1340,58 @@ def test_season_name_is_normalised_and_empty_season_is_not_created(tree, tmp_pat
     assert res['seasons'] == 2 and res['empty'] == ['N260１０２'] and res['rows'] > 0
     sh, srows = _read_csv(res['summary_path'])
     assert [int(r['Videos']) for r in srows if r['Season'] != fixture.SEASON] == [0]
+
+
+def test_avi_date_is_read_from_the_header_without_going_to_the_end(tmp_path, monkeypatch):
+    """AVI の撮影日時がヘッダー（IDIT）にあれば、映像の後ろまでは読みに行かない。なければ、後ろの INFO も見る。"""
+    import struct
+    import tm_media
+    frames = [fixture.jpeg_frame(i) * 40 for i in range(6)]
+    head = str(tmp_path / 'head.avi')
+    fixture.synth_avi(head, frames, idit='2026:01:05 06:07:08')
+    tail = str(tmp_path / 'tail.avi')
+    fixture.synth_avi(tail, frames)
+    with open(tail, 'rb') as f:
+        body = f.read()
+    icrd = b'ICRD' + struct.pack('<I', 20) + b'2026-02-03 04:05:06\x00'
+    info = b'LIST' + struct.pack('<I', 4 + len(icrd)) + b'INFO' + icrd
+    with open(tail, 'wb') as f:
+        f.write(body[:4] + struct.pack('<I', len(body) - 8 + len(info)) + body[8:] + info)
+    none = str(tmp_path / 'none.avi')
+    fixture.synth_avi(none, frames)
+
+    far = {}
+    real_open = open
+
+    class Watch:
+        """どこまで読んだかを覚えるファイル。"""
+        def __init__(self, path):
+            self.f = real_open(path, 'rb')
+            self.name = os.path.basename(path)
+
+        def seek(self, pos, *a):
+            far[self.name] = max(far.get(self.name, 0), pos)
+            return self.f.seek(pos, *a)
+
+        def read(self, n=-1):
+            return self.f.read(n)
+
+        def fileno(self):
+            return self.f.fileno()
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            self.f.close()
+    monkeypatch.setattr(tm_media, 'open', lambda path, mode='rb': Watch(path), raising=False)
+    size = os.path.getsize(head)
+    assert tm_media.embedded_datetime(head) == (datetime(2026, 1, 5, 6, 7, 8), 'avi')
+    assert far['head.avi'] < 400 < size - 1000                       # 映像の後ろへは行っていない
+    assert tm_media.embedded_datetime(tail) == (datetime(2026, 2, 3, 4, 5, 6), 'avi')
+    assert far['tail.avi'] > os.path.getsize(tail) - 200             # 末尾の INFO まで見た
+    assert tm_media.embedded_datetime(none) == (None, '')
+    assert far['none.avi'] > os.path.getsize(none) - 200             # 日時がなければ、末尾まで確かめる
+    # 再生のための読み方（コマの位置の一覧）は変わらない
+    monkeypatch.undo()
+    assert len(tm_media.parse_avi(head)['frames']) == 6

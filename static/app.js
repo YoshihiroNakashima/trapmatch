@@ -40,7 +40,7 @@
   const DEC_API = { '': '', k: 'keep', d: 'delete', e: 'except' };
   const DEC_CODE = { '': '', keep: 'k', delete: 'd', except: 'e' };
   const ROW_H = 28;
-  const UI_VERSION = '0.8.0';      // この画面のプログラムの版（tm_core.py の VERSION と同じにする）
+  const UI_VERSION = '0.8.1';      // この画面のプログラムの版（tm_core.py の VERSION と同じにする）
 
   const S = {
     cfg: null, ffmpeg: false, dataDir: '', season: '', data: null, busy: false,

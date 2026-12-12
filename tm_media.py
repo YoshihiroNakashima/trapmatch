@@ -226,8 +226,12 @@ def _frames_from_movi(f, start, end, tags, out, depth=0):
             out.append((data, size))
 
 
-def parse_avi(path, want_frames=True):
-    """AVI のヘッダーと、映像のコマの位置の一覧を読む。"""
+def parse_avi(path, want_frames=True, date_only=False):
+    """AVI のヘッダーと、映像のコマの位置の一覧を読む。
+
+    date_only が真のときは、撮影日時だけが要る。ヘッダーで日時が読めたら、映像の後ろ（ファイルの末尾）までは見に行かない
+    （ファイルの先頭と末尾の 2 か所を読むところが、先頭の 1 か所で済む）。
+    """
     with open(path, 'rb') as f:
         fsize = os.fstat(f.fileno()).st_size
         head = f.read(12)
@@ -249,6 +253,8 @@ def parse_avi(path, want_frames=True):
                     _parse_hdrl(f, data + 4, lend, info, streams)
                 elif ltype == b'movi':
                     movi = (data, lend)
+                    if date_only and (parse_date_text(info['idit']) or parse_date_text(info['icrd'])):
+                        break
                 elif ltype == b'INFO':
                     _parse_info_list(f, data + 4, lend, info)
             elif cid == b'idx1':
@@ -402,7 +408,7 @@ def embedded_datetime(path):
     ext = os.path.splitext(path)[1].lower()
     try:
         if ext == '.avi':
-            info = parse_avi(path, want_frames=False)
+            info = parse_avi(path, want_frames=False, date_only=True)
             dt = parse_date_text(info.get('idit')) or parse_date_text(info.get('icrd'))
             return (dt, 'avi') if dt else (None, '')
         if ext in ('.mp4', '.mov', '.m4v'):

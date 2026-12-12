@@ -390,6 +390,9 @@ def test_video_times_are_read_for_the_whole_season(env, monkeypatch):
         time.sleep(0.05)
         return real(path)
     monkeypatch.setattr(tm_media, 'embedded_datetime', slow)
+    # 動画は何本かを並行して、何本かずつまとめて読む。ここでは 1 本ずつ、2 本ごとに時間を見るようにして確かめる
+    monkeypatch.setattr(tm_core, 'READ_WORKERS_BG', 1)
+    monkeypatch.setattr(tm_core, 'READ_BATCH', 2)
     # 1 回の呼び出しは、決めた時間だけ読む。読めた動画の値だけを返し、残りの本数を知らせる。
     # first に渡した Station の動画を先に読む
     r = tm_core.dtc_read_all(store, S, budget=0.12, fresh=True, first='BSN0870')
@@ -410,10 +413,78 @@ def test_video_times_are_read_for_the_whole_season(env, monkeypatch):
     p = by_name(tm_core.load_payload(store, S))
     assert all(p[k][10:12] == ([want[k], 1] if k[0] != 'BSN0999' else ['NA', 1]) for k in new)
     assert not any(x.startswith('BSN0999/') for x in seen)
+    # HDD と NAS に同じ動画（同じ拡張子、同じ大きさ）があるときは、片方だけを開く。日時が入っていない動画を、
+    # もう片方でも開いて確かめることはしない
+    assert len(seen) == 7 and len(set(seen)) == 7
     # 読んだ結果は覚えているので、もう一度呼んでも動画を読まない
     n = len(seen)
     assert tm_core.dtc_read_all(store, S, fresh=True) == {'values': {}, 'pending': 0, 'unreadable': 0}
     assert len(seen) == n
+
+
+def test_reading_in_parallel_keeps_the_order_and_the_values(env, monkeypatch):
+    """同期で行を足すときは、動画を並行して確かめる。読み終わる順が前後しても、足す行の順と値は変わらない。"""
+    import time
+    import tm_media
+    t, store = env
+    st = 'BSN0500'
+    base = datetime(2024, 3, 1, 8, 0, 0)
+    names = ['IMG_%04d' % i for i in range(1, 61)]
+    for i, n in enumerate(names):
+        when = (base + timedelta(minutes=7 * i)).timestamp()
+        for root in (t['hdd'], t['nas']):
+            p = os.path.join(root, S, st, n + '.AVI')
+            fixture.put(p, ('%s/%s ' % (st, n)).encode() * 30)
+            os.utime(p, (when, when))
+    tm_core.run_scan(store, S, tm_core.Job('scan', S))
+    items = by_name(tm_core.load_payload(store, S))
+    tm_core.set_decision(store, S, [items[(st, n)][0] for n in names], 'keep')
+    real = tm_media.embedded_datetime
+    opened = []
+
+    def uneven(path):
+        name = os.path.basename(path)
+        opened.append(name)
+        time.sleep(0.03 if int(name[4:8]) % 8 == 1 else 0.001)       # 8 本に 1 本は、返事が遅い
+        return real(path)
+    monkeypatch.setattr(tm_media, 'embedded_datetime', uneven)
+    res = sync(store)
+    assert res['csv']['added'] == 60 and res['csv']['look_read'] == 60 and res['csv']['look_seconds'] >= 0
+    assert sorted(opened) == sorted(n + '.AVI' for n in names)          # 1 本につき 1 回だけ開く
+    rows = rows_of(t)
+    assert [(n, rows[(st, n)]['DateTime']) for n in names] == [
+        (n, (base + timedelta(minutes=7 * i)).strftime(FMT)) for i, n in enumerate(names)]
+    with open(t['csv'], 'rb') as f:
+        order = [x.split(',')[3] for x in f.read().decode('cp932').split('\n') if ',%s,' % st in x]
+    assert order == [n + '.AVI' for n in names]
+    # 確かめるのにかかった時間と本数は、操作の記録に残す（遅いときの手がかり）
+    look = [e for e in store.operations() if e.get('op') == 'csv_add'][-1]['look']
+    assert look[1:] == [60, 60] and look[0] >= 0
+
+
+def test_the_faster_copy_is_opened_when_one_place_is_slow(env, monkeypatch):
+    """同じ動画が HDD と NAS にあって、片方が遅いときは、速いほうの控えを開く（結果は同じ）。"""
+    import time
+    import tm_media
+    t, store = env
+    monkeypatch.setattr(tm_core, '_READ_COST', {})
+    real = tm_media.embedded_datetime
+    opened = {'hdd': 0, 'nas': 0}
+
+    def slow_hdd(path):
+        where = 'hdd' if path.startswith(t['hdd'] + os.sep) else 'nas'
+        opened[where] += 1
+        time.sleep(0.02 if where == 'hdd' else 0.001)
+        return real(path)
+    monkeypatch.setattr(tm_media, 'embedded_datetime', slow_hdd)
+    monkeypatch.setattr(tm_core, 'READ_WORKERS_BG', 1)
+    r = tm_core.dtc_read_all(store, S, fresh=True)
+    assert len(r['values']) == 8 and r['pending'] == 0
+    # はじめの 1 本は HDD で読み、遅いと分かったので NAS を試し、速かったので残りは NAS で読む
+    assert opened == {'hdd': 1, 'nas': 7}
+    want = {(st, n): tt.strftime(FMT) for st, v in VIDEOS.items() for n, tt, _o, _c in v}
+    items = by_name(tm_core.load_payload(store, S))
+    assert all(items[k][10] == want[k] for k in NEW)
 
 
 def test_unreadable_videos_do_not_stall_the_reading(env, monkeypatch):

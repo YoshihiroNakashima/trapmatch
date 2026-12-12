@@ -19,7 +19,7 @@ from datetime import datetime, timedelta
 import tm_csv
 import tm_media
 
-VERSION = '0.8.0'
+VERSION = '0.8.1'
 
 # 状態のビット
 F_MISSING = 1    # 欠け（一部の保存場所にしかない）
@@ -1428,47 +1428,109 @@ def resolve_file(store, season, item_id, src_id, n=0):
     raise KeyError('ファイルが見つかりません')
 
 
-def ensure_embedded(con, meta, it, offline=()):
-    """埋め込みの撮影日時を読んで保存する。読んだあとの it を返す。
+READ_WORKERS = 8        # 動画の撮影日時を並行して読む数（同期、書き出し、突き合わせ）
+READ_WORKERS_BG = 4     # Season を開いたときに裏で読む数（再生などの邪魔をしないよう、少なめにする）
+READ_BATCH = 16         # 裏で読むときに、まとめて読む本数（この本数ごとに、決めた時間が過ぎたかを見る）
 
-    offline は、つながっていない場所（保存場所のフォルダのパス）。そこのファイルは読みに行かず、読めなかったものとして扱う。
-    読めなかったファイルがあっても、同じ拡張子で同じサイズのファイル（同じ内容の控え）を別の保存場所で
-    読めていれば、その結果で決める。HDD を外していても、NAS に同じ動画があれば調べられる。
+
+_READ_COST = {}         # {保存場所のフォルダ: 動画 1 本の日時を読むのにかかった時間のならし（秒）}
+
+
+def _note_cost(root, seconds):
+    old = _READ_COST.get(root)
+    _READ_COST[root] = seconds if old is None else old * 0.8 + seconds * 0.2
+
+
+def _by_speed(copies):
+    """同じ内容の控え [(保存場所, ファイル, 場所)] を、開く順に並べる。
+
+    ふだんは保存場所の並び順のまま。先頭の場所が遅い（1 本に 5 ミリ秒より多くかかっている）ときだけ、まだ速さを
+    知らない場所を一度試し、半分より短い時間で読める場所があれば、そちらを先に開く（HDD より NAS のほうが速い、
+    またはその逆、という環境の違いに合わせるため。どの控えを読んでも、結果は同じ）。
     """
-    it['dt_unreadable'] = False
-    if it['dt_emb'] is not None:
-        return it
-    found = None
-    unread = []
-    read_ok = set()
+    if len(copies) < 2:
+        return copies
+    base = _READ_COST.get(copies[0][2])
+    if base is None or base <= 0.005:
+        return copies
+
+    def key(c):
+        cost = _READ_COST.get(c[2])
+        if cost is None:
+            return 0.0
+        return cost if cost < base * 0.5 else base
+    return sorted(copies, key=key)
+
+
+def probe_embedded(meta, it, offline=()):
+    """動画を開いて、埋め込みの撮影日時を調べる。保存はしない（作業状態に触れないので、スレッドから呼べる）。
+
+    戻り値: (日時か 'NA', 種類, 読んだ場所)。読めなかったときは None。
+    offline は、つながっていない場所（保存場所のフォルダのパス）。そこのファイルは読みに行かない。
+    同じ拡張子で同じサイズのファイルは、同じ内容の控えとして扱い、そのうちの 1 つだけを開く
+    （HDD の動画に日時がなければ、NAS にある同じ動画を開いても同じ結果になる）。開けなかったときは、ほかの控えを試す。
+    HDD を外していても、NAS に同じ動画があれば調べられる。どの控えも開けなかった動画は「読めなかった」とする
+    （「日時が入っていない」とは区別する）。ただし、別の動画（変換した MP4 など）で日時が読めていれば、その日時で決める。
+    """
+    groups = {}         # (拡張子, サイズ) -> [(保存場所, ファイル, 場所)]
+    order = []
     for s in meta['sources']:
         if s['type'] != 'folder':
             continue
         for f in it['files'].get(s['id']) or []:
             same = (ext_of(f[0]).lower(), f[1])
-            if root_of(s, f) in offline:
-                unread.append(same)
-                continue
+            if same not in groups:
+                groups[same] = []
+                order.append(same)
+            groups[same].append((s, f, root_of(s, f)))
+    unreadable = False
+    for same in order:
+        read = False
+        for s, f, root in _by_speed([c for c in groups[same] if c[2] not in offline]):
+            t0 = time.perf_counter()
             try:
                 dt, kind = tm_media.embedded_datetime(file_path(s, meta['season'], f))
             except OSError:
-                unread.append(same)     # 読めなかった（接続が切れているなど）。「日時なし」とは区別する
+                _note_cost(root, max(1.0, time.perf_counter() - t0))    # 開けなかった場所は、あと回しにする
                 continue
-            read_ok.add(same)
+            _note_cost(root, time.perf_counter() - t0)
             if dt is not None:
-                found = (dt.strftime('%Y-%m-%d %H:%M:%S'), kind, '%s: %s' % (s['name'], f[0]))
-                break
-        if found:
+                return (dt.strftime('%Y-%m-%d %H:%M:%S'), kind, '%s: %s' % (s['name'], f[0]))
+            read = True
             break
-    if found is None and any(u not in read_ok for u in unread):
-        it['dt_unreadable'] = True      # 記録しない。次に読めたときに改めて調べる
-        return it
-    if found is None:
-        found = ('NA', '', '')
-    con.execute('UPDATE items SET dt_emb=?, dt_kind=?, dt_src=? WHERE id=?',
-                (found[0], found[1], found[2], it['id']))
-    it['dt_emb'], it['dt_kind'], it['dt_src'] = found
+        if not read:
+            unreadable = True
+    return None if unreadable else ('NA', '', '')
+
+
+def store_embedded(con, it, found):
+    """probe_embedded の結果を保存する。読めなかったとき（None）は記録せず、次に読めたときに改めて調べる。"""
+    it['dt_unreadable'] = found is None
+    if found is not None:
+        con.execute('UPDATE items SET dt_emb=?, dt_kind=?, dt_src=? WHERE id=?',
+                    (found[0], found[1], found[2], it['id']))
+        it['dt_emb'], it['dt_kind'], it['dt_src'] = found
     return it
+
+
+def ensure_embedded(con, meta, it, offline=()):
+    """埋め込みの撮影日時を読んで保存する。読んだあとの it を返す。"""
+    it['dt_unreadable'] = False
+    if it['dt_emb'] is not None:
+        return it
+    return store_embedded(con, it, probe_embedded(meta, it, offline))
+
+
+def parallel_map(fn, items, workers=READ_WORKERS, chunk=256):
+    """items を chunk 個ずつ、workers 本のスレッドで fn にかけ、items の順に (item, 結果) を返す。
+
+    動画を 1 本ずつ開く処理は、保存場所からの返事を待つ時間がほとんどなので、並行して頼むと速くなる。
+    fn はスレッドで動くので、作業状態（データベース）には触れないこと。
+    """
+    with ThreadPoolExecutor(max_workers=workers) as ex:
+        for k in range(0, len(items), chunk):
+            part = items[k:k + chunk]
+            yield from zip(part, ex.map(fn, part))
 
 
 def embedded_text(it, tzmode, fmt):
@@ -1896,7 +1958,7 @@ def dtc_read(con, meta, cfg, station=None, budget=4.0, failed=None, first=None):
 
     対象は、動画があって CSV に行がなく、入れ方が「あとで入力する」でない Station の、まだ読んでいない動画。
     戻り値: (今回読めた動画の番号, まだ読んでいない本数, 読めなかった本数)
-    読んだ結果は 1 本ごとに保存する（読み取りのあいだ、判断の保存などを待たせないため）。同期のときにもう一度読むことはない。
+    動画は READ_WORKERS_BG 本を並行して読み、READ_BATCH 本ごとに保存する。保存した結果は、同期のときにもう一度読むことはない。
     failed は、読めなかった動画の番号の集合。そこにある動画は試さず、読めなかった動画は足す。
     station を渡すと、その Station だけを読む。first に Station を渡すと、その Station の動画を先に読む。
     """
@@ -1924,26 +1986,26 @@ def dtc_read(con, meta, cfg, station=None, budget=4.0, failed=None, first=None):
             modes[st] = station_dtc_mode(meta, settings, st)[0]
         if modes[st] != 'na' and not (cf and _typed_dt(json.loads(cf), cols, i_dt)):
             todo.append(item_id)
+    rest = [i for i in todo if i not in failed]
+    unreadable = len(todo) - len(rest)
     read = []
-    pending = unreadable = 0
-    offline = None
-    t_end = time.time() + budget
-    for item_id in todo:
-        if item_id in failed:
-            unreadable += 1
-            continue
-        if not budget or time.time() >= t_end:
-            pending += 1
-            continue
-        if offline is None:
-            offline = offline_roots(meta['sources'])
-        it = ensure_embedded(con, meta, _row_dict(con, item_id), offline)
-        if it.get('dt_unreadable'):
-            failed.add(item_id)
-            unreadable += 1
-        else:
-            con.commit()
-            read.append(item_id)
+    done = 0
+    if budget and rest:
+        offline = offline_roots(meta['sources'])
+        t_end = time.time() + budget
+        with ThreadPoolExecutor(max_workers=READ_WORKERS_BG) as ex:
+            while done < len(rest) and time.time() < t_end:
+                batch = [_row_dict(con, i) for i in rest[done:done + READ_BATCH]]
+                done += len(batch)
+                for it, found in zip(batch, ex.map(lambda x: probe_embedded(meta, x, offline), batch)):
+                    store_embedded(con, it, found)
+                    if found is None:
+                        failed.add(it['id'])
+                        unreadable += 1
+                    else:
+                        read.append(it['id'])
+                con.commit()
+    pending = len(rest) - done
     return read, pending, unreadable
 
 
@@ -2672,8 +2734,11 @@ def export_csv(store, season, opts, job):
         refs = dtc_refs(con, meta) if any(
             station_dtc_mode(meta, settings, it['station'])[0] == 'prev' for it in to_add) else {}
         dtc_counts = {}
-        for n, it in enumerate(to_add, 1):
-            ensure_embedded(con, meta, it)
+        probe = lambda x: probe_embedded(meta, x) if x['dt_emb'] is None else False       # noqa: E731
+        for n, (it, found) in enumerate(parallel_map(probe, to_add), 1):
+            it['dt_unreadable'] = False
+            if found is not False:
+                store_embedded(con, it, found)
             if it.get('dt_unreadable'):
                 n_unreadable += 1
             if n % 50 == 0:
@@ -2955,17 +3020,30 @@ def csv_apply(store, season, opts, job):
         job.update(phase='動画を確かめ中', done=0, total=len(targets))
         rows = []
         added = []
-        n_changed = n_unreadable = n_emb = n_mtime = n_na = n_added_true = 0
-        for n, it in enumerate(targets, 1):
+        n_changed = n_unreadable = n_emb = n_mtime = n_na = n_added_true = n_read = 0
+
+        def look(it):
+            # 行を足す動画を 1 本ずつ確かめる: 走査のときと同じ大きさのファイルがいまもあるか。DateTime に入れる
+            # 撮影日時をまだ読んでいなければ、動画を開いて読む。スレッドで動くので、ここでは保存しない
+            if not _still_there(it, basis, offline, meta['season']):
+                return 'changed', None
+            typed = any(cols.get(k.strip().casefold()) == i_dt and v for k, v in (it['csv_fields'] or {}).items())
+            if i_dt >= 0 and not typed and it['dt_emb'] is None:
+                return 'read', probe_embedded(meta, it, offline)
+            return 'ok', None
+
+        t_look = time.time()
+        for n, (it, (state, found)) in enumerate(parallel_map(look, targets), 1):
             if n % 20 == 0:
                 con.commit()
                 job.update(done=n)
-            if not _still_there(it, basis, offline, meta['season']):
+            if state == 'changed':
                 n_changed += 1
                 continue
-            typed = any(cols.get(k.strip().casefold()) == i_dt and v for k, v in (it['csv_fields'] or {}).items())
-            if i_dt >= 0 and not typed:
-                ensure_embedded(con, meta, it, offline)
+            it['dt_unreadable'] = False
+            if state == 'read':
+                n_read += 1
+                store_embedded(con, it, found)
                 if it.get('dt_unreadable'):
                     n_unreadable += 1
                     continue
@@ -2999,6 +3077,8 @@ def csv_apply(store, season, opts, job):
         'mark_items': len(mark_keys), 'marked': 0, 'rewritten': False, 'record_changes': '',
         'added': 0, 'path': path, 'targets': len(targets), 'elsewhere': elsewhere,
         'changed': n_changed, 'unreadable': n_unreadable,
+        # 「動画を確かめ中」にかかった秒数と、そのうち撮影日時を読むために開いた動画の本数（遅いときの手がかり）
+        'look_seconds': round(time.time() - t_look, 1), 'look_read': n_read,
         'added_embedded': n_emb, 'added_mtime': n_mtime, 'added_na': n_na, 'minute_only': minute_only,
         # 足す行の DateTimeCorrected の入れ方と、由来ごとの行数
         'dtc': dtc_result(csv_meta, dtc_counts),
@@ -3155,7 +3235,9 @@ def _csv_after_write(store, season, meta, rows, added, sets, w, res, job, dtc_ma
              'backup': res['backup'], 'backup_day': datetime.now().strftime('%Y-%m-%d'), 'record': '',
              'record_changes': res.get('record_changes', ''),
              # 足した行の DateTimeCorrected の入れ方と、由来ごとの行数
-             'dtc': res.get('dtc')}
+             'dtc': res.get('dtc'),
+             # 動画を確かめるのにかかった秒数、確かめた本数、撮影日時を読むために開いた本数
+             'look': [res.get('look_seconds'), res.get('targets'), res.get('look_read')]}
     if rows:
         try:
             base = os.path.splitext(os.path.basename(path))[0]
@@ -3224,9 +3306,11 @@ def dt_check(store, season, job, limit=300):
                'unreadable': 0,
                'match': 0, 'within_minute': 0, 'differ': 0, 'offsets': {}, 'kinds': {}, 'tzmode': tzmode,
                'examples': []}
-        for n, item_id in enumerate(sample, 1):
-            it = _row_dict(con, item_id)
-            ensure_embedded(con, meta, it)
+        probe = lambda x: probe_embedded(meta, x) if x['dt_emb'] is None else False       # noqa: E731
+        for n, (it, found) in enumerate(parallel_map(probe, [_row_dict(con, i) for i in sample]), 1):
+            it['dt_unreadable'] = False
+            if found is not False:
+                store_embedded(con, it, found)
             if n % 20 == 0:
                 con.commit()
                 job.update(done=n)
