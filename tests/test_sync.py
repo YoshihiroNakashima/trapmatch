@@ -326,9 +326,10 @@ def test_plan_and_counts(env):
     assert sm['skip'] == {} and c['skips'] == [] and (sm['keep'], sm['delete'], sm['undecided']) == (6, 3, 1)
     assert sm['new_station'] == {'HDD': [1, 1]}          # L: HDD に Station（BSN0002）のフォルダがない。作ってコピーする
     assert c['csv']['add_keep'] == 1 and c['csv']['add_delete'] == 1 and c['csv']['add_undecided'] == 1
-    # DeleteFlag を TRUE にするのは、動画があるもの（E の 2 行と H）だけ。CSV にしかない J は、削除すると判断してあっても数えない
-    assert (c['csv']['flag'], c['csv']['flag_rows'], c['csv']['mark'], c['csv']['has_delflag']) == (2, 3, 1, True)
-    assert (c['csv']['lost'], c['csv']['lost_delete']) == (2, 1)                 # I と J。うち J は「削除する」
+    # DeleteFlag を TRUE にするのは、削除すると判断した動画の行（E の 2 行、H、J）。J は CSV にしかない行で、
+    # 動画はないが、判断に従って TRUE にする（削除した動画の記録にする）
+    assert (c['csv']['flag'], c['csv']['flag_rows'], c['csv']['mark'], c['csv']['has_delflag']) == (3, 4, 1, True)
+    assert (c['csv']['lost'], c['csv']['flag_lost']) == (1, 1)                   # そのまま残すのは I（残す）。J は TRUE にする
     assert all(x['ok'] for x in c['space']) and c['offline'] == []
     plan = tm_sync.build_plan(store, S)
     op = {(o['station'], o['stem'], o['act'], o['src_name']): o for o in plan['ops']}
@@ -391,7 +392,7 @@ def test_sync_makes_the_three_places_agree(env, monkeypatch):
     # CSV: 行は消さない。削除すると判断した動画の行は DeleteFlag が TRUE になり、現存する動画の行が足される
     lines = csv_lines(t)
     r = res['csv']
-    assert r['rewritten'] and (r['flag_items'], r['flagged'], r['flag_verified'], r['lost']) == (2, 3, 2, 2)
+    assert r['rewritten'] and (r['flag_items'], r['flagged'], r['flag_verified'], r['lost'], r['flag_lost']) == (3, 4, 3, 1, 1)
     assert (r['added'], r['added_true'], r['verified'], r['mark_items'], r['marked']) == (2, 1, 2, 1, 1)
     assert open(r['backup'], 'rb').read() == csv_before and r['backup_new']
     hdr = REAL_HEADER.split(',')
@@ -402,14 +403,16 @@ def test_sync_makes_the_three_places_agree(env, monkeypatch):
         if a == b:
             continue
         diff = [i for i in range(len(fa)) if fa[i] != fb[i]]
-        if fa[i_file] in ('IMG_0005.AVI', 'IMG_0008.AVI'):
+        if fa[i_file] in ('IMG_0005.AVI', 'IMG_0008.AVI', 'IMG_0010.AVI'):
             assert diff == [i_del] and (fa[i_del], fb[i_del]) == ('FALSE', 'TRUE')
         else:
             assert fa[i_file] == 'IMG_0009.AVI' and diff == [i_rem] and (fa[i_rem], fb[i_rem]) == ('NA', 'csvのみ')
-    assert sum(1 for a, b in zip(lines0[:-1], lines) if a != b) == 4
-    # J（どの保存場所にも動画がない。削除すると判断）の行は、1 文字も変わらない。DeleteFlag は FALSE のまま
-    j0 = [x for x in lines0 if ',IMG_0010.AVI,' in x]
-    assert len(j0) == 1 and j0[0] in lines and j0[0].split(',')[i_del] == 'FALSE'
+    assert sum(1 for a, b in zip(lines0[:-1], lines) if a != b) == 5
+    # J（どの保存場所にも動画がない。削除すると判断）の行は、DeleteFlag だけが TRUE に変わる（削除した動画の記録になる）。
+    # I（同じく動画がない。残すと判断）の行の DeleteFlag は、FALSE のまま
+    j0, j1 = ([x for x in ls if ',IMG_0010.AVI,' in x] for ls in (lines0, lines))
+    assert len(j0) == len(j1) == 1 and (j0[0].split(',')[i_del], j1[0].split(',')[i_del]) == ('FALSE', 'TRUE')
+    assert [x for x in lines if ',IMG_0009.AVI,' in x][0].split(',')[i_del] == 'FALSE'
     # 足した行の DateTimeCorrected は、既定の入れ方（動画の日時のまま）で DateTime と同じ値
     assert lines[-3:] == [
         '%s,%s,%s,IMG_0004.AVI,%s,%s,,,%s' % ((S, S, ST) + (mtime_text(t, ST, 'IMG_0004.AVI'),) * 2 + (REAL_DEFAULT_TAIL,)),
@@ -421,7 +424,8 @@ def test_sync_makes_the_three_places_agree(env, monkeypatch):
     ch = list(csv.DictReader(open(r['record_changes'], encoding='utf-8-sig', newline='')))
     assert sorted((x['File'], x['Column'], x['Old'], x['New']) for x in ch) == [
         ('IMG_0005.AVI', 'DeleteFlag', 'FALSE', 'TRUE'), ('IMG_0005.AVI', 'DeleteFlag', 'FALSE', 'TRUE'),
-        ('IMG_0008.AVI', 'DeleteFlag', 'FALSE', 'TRUE'), ('IMG_0009.AVI', 'Remarks', 'NA', 'csvのみ')]
+        ('IMG_0008.AVI', 'DeleteFlag', 'FALSE', 'TRUE'), ('IMG_0009.AVI', 'Remarks', 'NA', 'csvのみ'),
+        ('IMG_0010.AVI', 'DeleteFlag', 'FALSE', 'TRUE')]
 
     # 一覧: 残した動画は一致、削除した動画は「削除済み」（不一致には数えない）。判断と番号は保たれる
     p = tm_core.load_payload(store, S)
@@ -433,10 +437,11 @@ def test_sync_makes_the_three_places_agree(env, monkeypatch):
         assert a[4] == tm_core.F_DELETED and a[3] == 4 and a[5] == 'd' and a[9] == tm_core.DF_TRUE
         assert not a[4] & tm_core.F_NEEDS
     assert items[(ST, 'IMG_0009')][4] == tm_core.F_CSVONLY and items[(ST, 'IMG_0011')][5] == ''
-    # 失われた動画（J）は「CSV のみ」のまま。判断は残るが、DeleteFlag は FALSE
+    # CSV にしかなかった行（J）も、削除すると判断したので「削除済み」になり、不一致から外れる。
+    # 残すと判断した I は「CSV のみ」のまま
     j = items[(ST, 'IMG_0010')]
-    assert j[4] == tm_core.F_CSVONLY and j[5] == 'd' and j[9] == tm_core.DF_FALSE
-    assert tm_core.season_counts(store.connect(S))['csv_only'] == 2
+    assert j[4] == tm_core.F_DELETED and j[5] == 'd' and j[9] == tm_core.DF_TRUE and not j[4] & tm_core.F_NEEDS
+    assert tm_core.season_counts(store.connect(S))['csv_only'] == 1
 
     # 記録: 実行ごとの一覧と、操作の記録
     rep = list(csv.DictReader(open(res['report'], encoding='utf-8-sig', newline='')))
@@ -445,7 +450,7 @@ def test_sync_makes_the_three_places_agree(env, monkeypatch):
     assert '同じ内容' in same['Note'] and same['To'] == B(ST, 'IMG_0005.AVI')
     ops = store.operations()
     assert [o['op'] for o in ops].count('sync_copy') == 4 and [o['op'] for o in ops].count('sync_move') == 6
-    assert ops[0]['op'] == 'csv_rewrite' and ops[0]['flagged'] == 3
+    assert ops[0]['op'] == 'csv_rewrite' and ops[0]['flagged'] == 4
 
     # もう一度実行しても、することはない
     csv_now = open(t['csv'], 'rb').read()
@@ -453,6 +458,42 @@ def test_sync_makes_the_three_places_agree(env, monkeypatch):
     assert again['planned'] == 0 and again['copied'] == again['moved'] == 0
     assert again['csv']['added'] == 0 and not again['csv']['rewritten'] and open(t['csv'], 'rb').read() == csv_now
     assert tree_hashes(t['hdd'], t['nas_y'], t['nas_z'], t['bk']) == after
+
+
+def test_csv_only_rows_judged_delete_become_deleted_records(env):
+    """CSV にしかない行（どの保存場所にも動画がない行）を「削除する」と判断すると、同期で DeleteFlag が TRUE になり、
+    「削除済み」に移って不一致から外れる。ほかの判断の行は、これまでどおり変えない。"""
+    t, store = env
+    hdr = REAL_HEADER.split(',')
+    i_del = hdr.index('DeleteFlag')
+    flag = lambda name: [x.split(',')[i_del] for x in csv_lines(t)                                 # noqa: E731
+                         if x.startswith(S + ',') and ',%s.AVI,' % name in x]
+    decide(store, delete=['IMG_0010'])                       # J: CSV にだけある。I（IMG_0009）は未判断のまま
+    c = tm_sync.sync_counts(store, S)['csv']
+    assert (c['flag'], c['flag_rows'], c['flag_lost'], c['lost']) == (1, 1, 1, 1)
+    files = tree_hashes(t['hdd'], t['nas_y'], t['nas_z'], t['bk'])
+    # CSV を更新しない同期では、何も変わらない
+    before = open(t['csv'], 'rb').read()
+    res = sync(store, csv=False)
+    assert open(t['csv'], 'rb').read() == before and (res['copied'], res['moved'], res['failed']) == (0, 0, 0)
+    res = sync(store)
+    r = res['csv']
+    assert (r['flag_items'], r['flagged'], r['flag_verified'], r['flag_lost'], r['lost'], r['added']) == (1, 1, 1, 1, 1, 0)
+    assert r['rewritten'] and open(r['backup'], 'rb').read() == before
+    assert (flag('IMG_0010'), flag('IMG_0009')) == (['TRUE'], ['FALSE'])
+    # 変わったのは、その 1 行の DeleteFlag だけ。動画には触れない（動かすものがない）
+    ch = list(csv.DictReader(open(r['record_changes'], encoding='utf-8-sig', newline='')))
+    assert [(x['File'], x['Column'], x['Old'], x['New']) for x in ch] == [('IMG_0010.AVI', 'DeleteFlag', 'FALSE', 'TRUE')]
+    assert (res['copied'], res['moved']) == (0, 0) and tree_hashes(t['hdd'], t['nas_y'], t['nas_z'], t['bk']) == files
+    items = by_name(tm_core.load_payload(store, S))
+    j, i = items[(ST, 'IMG_0010')], items[(ST, 'IMG_0009')]
+    assert j[4] == tm_core.F_DELETED and not j[4] & tm_core.F_NEEDS and j[5] == 'd' and j[9] == tm_core.DF_TRUE
+    assert i[4] == tm_core.F_CSVONLY and i[9] == tm_core.DF_FALSE
+    # もう一度実行しても、することはない
+    now = open(t['csv'], 'rb').read()
+    again = sync(store)['csv']
+    assert (again['flag_items'], again['rewritten']) == (0, False) and open(t['csv'], 'rb').read() == now
+    assert tm_sync.sync_counts(store, S)['csv']['flag'] == 0
 
 
 def test_move_within_the_same_drive_renames(env):
@@ -568,7 +609,7 @@ def test_each_file_is_checked_again_before_it_is_touched(env, monkeypatch):
     fixture.put(os.path.join(t['hdd'], S, 'BSN0002', 'IMG_0001.AVI'), body('l'))     # コピー先に、同じ大きさのファイルがある
     with open(t['csv'], 'ab') as f:                         # F の行（DeleteFlag は TRUE）は、すでに CSV にあるものとする
         f.write(('%s,%s,%s,IMG_0006.AVI,2025-01-05T06:00:00Z,,,,%s\n' % (S, S, ST, REAL_DEFAULT_TAIL.replace('FALSE', 'TRUE', 1))).encode('cp932'))
-    assert csv_first(store)['csv']['flagged'] == 3
+    assert csv_first(store)['csv']['flagged'] == 4          # E の 2 行、H、J（CSV にしかない行）
     res = sync(store, csv=False)
     assert (res['copied'], res['moved'], res['already'], res['skipped'], res['failed']) == (1, 5, 1, 3, 0)
     notes = {(x['file'], x['act']): x['note'] for x in res['problems']}
@@ -685,8 +726,9 @@ def test_csv_without_deleteflag_column(tmp_path, monkeypatch):
     lines0 = csv_lines(t)
     res = sync(store)
     r = res['csv']
-    # DeleteFlag 列がない CSV: 行は足すが、TRUE にはできない（件数を知らせる）。動画の移動は行う
-    assert (r['added'], r['added_true'], r['flag_items'], r['no_delflag'], r['marked']) == (2, 0, 0, 3, 1)
+    # DeleteFlag 列がない CSV: 行は足すが、TRUE にはできない（件数を知らせる。E、F、H と、CSV にしかない J）。動画の移動は行う
+    assert (r['added'], r['added_true'], r['flag_items'], r['no_delflag'], r['marked']) == (2, 0, 0, 4, 1)
+    assert (r['lost'], r['flag_lost'], c['lost'], c['flag_lost']) == (2, 0, 2, 0)       # I と J の行は、そのまま残る
     assert res['moved'] == 6 and len(csv_lines(t)) == len(lines0) + 2
     # 動画がなくなった行は、DeleteFlag がないので「CSV のみ」のまま
     items = by_name(tm_core.load_payload(store, S))
@@ -823,9 +865,10 @@ def test_places_are_written_from_the_state_after_the_sync(env, monkeypatch):
     # 退避先へ移した動画: どちらにもない。行は残り、DeleteFlag は TRUE
     assert place(rows, 'IMG_0005.AVI') == [('NA', 'NA')] * 2 and place(rows, 'IMG_0006.AVI') == [('NA', 'NA')]
     assert place(rows, 'IMG_0008.AVI') == [('NA', 'NA')] and rows[(ST, 'IMG_0008.AVI')][0]['DeleteFlag'] == 'TRUE'
-    # 失われた動画（CSV にだけ行がある）: 行はそのまま残り、DeleteFlag は FALSE。所在はどちらも NA
-    for name in ('IMG_0009.AVI', 'IMG_0010.AVI'):
-        assert place(rows, name) == [('NA', 'NA')] and rows[(ST, name)][0]['DeleteFlag'] == 'FALSE'
+    # CSV にだけ行がある動画: 行は残り、所在はどちらも NA。DeleteFlag は、残すと判断した I は FALSE のまま、
+    # 削除すると判断した J は TRUE
+    for name, flag in (('IMG_0009.AVI', 'FALSE'), ('IMG_0010.AVI', 'TRUE')):
+        assert place(rows, name) == [('NA', 'NA')] and rows[(ST, name)][0]['DeleteFlag'] == flag
     assert (ST, 'IMG_0011.AVI') not in rows                                     # 未判断で、行を足していない動画
 
     # 元の文字は 1 文字も変えていない: どの行も、元の行（か、同期で書き換えた行）の右に 2 列が足されただけ
@@ -835,7 +878,7 @@ def test_places_are_written_from_the_state_after_the_sync(env, monkeypatch):
     assert [x for x in lines if x.startswith('N250103,')] == [x + ',,' for x in n250103]     # ほかの Season は空欄
     for old in lines0[1:-1]:
         f = old.split(',')
-        if f[0] == S and f[3] in ('IMG_0005.AVI', 'IMG_0008.AVI'):
+        if f[0] == S and f[3] in ('IMG_0005.AVI', 'IMG_0008.AVI', 'IMG_0010.AVI'):
             old = old.replace(',FALSE,TRUE,FALSE,NA,', ',TRUE,TRUE,FALSE,NA,', 1)
         elif f[0] == S and f[3] == 'IMG_0009.AVI':
             old = old.replace(',NA,0,', ',csvのみ,0,', 1)
@@ -848,7 +891,7 @@ def test_places_are_written_from_the_state_after_the_sync(env, monkeypatch):
     assert not tm_core.csv_changed(tm_core.get_meta(store.connect(S))['csv'])
     items = by_name(p)
     assert items[(ST, 'IMG_0002')][4] == 0 and items[(ST, 'IMG_0005')][4] == tm_core.F_DELETED
-    assert items[(ST, 'IMG_0010')][4] == tm_core.F_CSVONLY
+    assert items[(ST, 'IMG_0010')][4] == tm_core.F_DELETED and items[(ST, 'IMG_0009')][4] == tm_core.F_CSVONLY
     d = tm_core.item_detail(store, S, items[(ST, 'IMG_0002')][0])
     assert d['header'][-2:] == ['HDD', 'NAS'] and d['sources'][2]['csv']['rows'][0][-2:] == ['T01H03', 'Z']
     op = [o for o in store.operations() if o.get('what') == 'places']

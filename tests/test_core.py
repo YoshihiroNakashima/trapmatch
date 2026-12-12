@@ -1162,14 +1162,16 @@ def test_csv_only_kept_rows_are_marked(tmp_path):
     res = tm_core.export_csv(store, S, {'mark': False}, tm_core.Job('x', S))
     assert res['marked'] == 0 and res['mark_items'] == 0
     assert 'csvのみ' not in open(res['path'], encoding='cp932', newline='').read()
-    # 同期の計画では、印を付ける動画として数える。CSV にしかない動画は、削除すると判断してあっても
-    # DeleteFlag を TRUE にしない（行をそのまま残す）
+    # 同期の計画では、印を付ける動画として数える。CSV にしかない動画のうち、削除すると判断したものは、
+    # DeleteFlag を TRUE にする（削除した動画の記録にする）。ほかの判断のものは、行をそのまま残す
     plan = tm_sync.export_plan(store, S)
-    assert (plan['csv']['mark'], plan['csv']['flag'], plan['csv']['mark_col']) == (3, 0, 'Remarks')
-    assert (plan['csv']['lost'], plan['csv']['lost_delete']) == (6, 1)
+    assert (plan['csv']['mark'], plan['csv']['flag'], plan['csv']['mark_col']) == (3, 1, 'Remarks')
+    assert (plan['csv']['lost'], plan['csv']['flag_lost']) == (5, 1)
     rows = [r for r in csv.reader(open(plan['path'], encoding='utf-8-sig', newline='')) if r[0].startswith('CSV')]
     assert [(r[0], r[6]) for r in rows if '追加' not in r[0] and '保存場所を書く' not in r[0]] == [
-        ('CSV の行に印を付ける', '3 本'), ('CSV の行をそのまま残す（どの保存場所にも動画がない）', '6 本')]
+        ('CSV の DeleteFlag を TRUE にする', '1 本'),
+        ('CSV の DeleteFlag を TRUE にする（うち、どの保存場所にも動画がない行）', '1 本'),
+        ('CSV の行に印を付ける', '3 本'), ('CSV の行をそのまま残す（どの保存場所にも動画がない）', '5 本')]
 
 
 def test_mark_is_idempotent_and_configurable(tmp_path):

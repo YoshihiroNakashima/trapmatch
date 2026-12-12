@@ -300,20 +300,25 @@ def main():
 
             # 6. CSV のみの行、重複の行
             page.click('#fMismatch')
-            page.click('#states .chip >> text=CSV のみ')
+            page.click('#states .chip[data-state="2"]')
             page.wait_for_timeout(300)
             check(page.evaluate('TM.S.view.length') == 1, '「CSV のみ」で絞れる')
+            names = page.evaluate("[...document.querySelectorAll('#states .chip')].map(b => b.firstChild.textContent)")
+            check(names[1:3] == ['CSV のみ（未削除）', 'CSV のみ（削除済み）'] and 'DeleteFlag が TRUE でない' in page.get_attribute('#states .chip[data-state="2"]', 'title'),
+                  'CSV にだけある動画の 2 つの状態が、並んで「CSV のみ（未削除）」「CSV のみ（削除済み）」と出る（%s）' % names[1:3])
             page.wait_for_function("document.getElementById('stageMsg').textContent.includes('どのフォルダにもありません')")
             # CSV にしかない動画を「残す」とすると、書き出しで印が付く
             page.wait_for_function("document.getElementById('detail').textContent.includes('CSV にしかない動画')")
             check('Note 列に「csvのみ」と書きます' in page.inner_text('#detail'), 'CSV にしかない動画に、付く印の説明が出る')
+            check('DeleteFlag 列がないので、「削除する」と判断しても行は変わりません' in page.inner_text('#detail'),
+                  'DeleteFlag 列がない CSV では、「削除する」と判断しても行が変わらないことを知らせる')
             page.keyboard.press('k')
             page.wait_for_timeout(500)
             pl = c.get('/api/items?season=N260101')[1]
             dec10 = [a[5] for a in pl['items'] if a[2] == 'IMG_0010' and pl['stations'][a[1]] == 'BSN0001']
             check(dec10 == ['k'], 'CSV にしかない動画を「残す」にできる（%s）' % dec10)
             page.screenshot(path=os.path.join(out, '06a_csv_only.png'))
-            page.click('#states .chip >> text=CSV のみ')
+            page.click('#states .chip[data-state="2"]')
             page.click('#states .chip >> text=場所内の重複')
             page.wait_for_timeout(400)
             check(page.locator('#detail input[name="pick"]').count() == 3, '重複では「これを正とする」を選べる')
@@ -867,10 +872,11 @@ def main():
             page.wait_for_selector('#exSyncBox [data-ex="sync"]')
             box = page.inner_text('#exSyncBox')
             backup = os.path.join(sy['bk'], 'DeleteBackup')
-            check('行を足す 2 本（残す 1、削除する 1）' in page.inner_text('#syCsvN') and 'DeleteFlag を TRUE にする 2 本（3 行）' in box,
+            check('行を足す 2 本（残す 1、削除する 1）' in page.inner_text('#syCsvN') and 'DeleteFlag を TRUE にする 3 本（4 行）（うち 1 本は、CSV にしかない行）' in box,
                   '同期の欄に、CSV に行う変更の件数が出る（%s）' % page.inner_text('#syCsvN'))
-            check('どの保存場所にも動画がない行の動画が 2 本' in box and '「削除する」と判断してある 1 本も同じ' in box,
-                  '失われた動画の行は、そのまま残すと出る')
+            check('「削除する」と判断した 1 本は、どの保存場所にも動画がない行' in box and 'DeleteFlag だけを TRUE にします' in box
+                  and 'ほかに、どの保存場所にも動画がない行の動画が 1 本' in box,
+                  'CSV にしかない行は、「削除する」と判断したものだけ DeleteFlag を TRUE にし、ほかは残すと出る')
             check(page.is_checked('#syPlaces') and page.inner_text('#syPlacesN') == 'HDD 列に「T01H03」、NAS 列に「Z」'
                   and 'HDD、NAS 列はまだないので、CSV の右端に作ります' in box,
                   '同期の欄に、保存場所の列に書く値が出る（%s）' % page.inner_text('#syPlacesN'))
@@ -888,7 +894,7 @@ def main():
             page.click('#exSyncBox [data-ex="sync"]')
             page.wait_for_selector('#exSyncConfirm')
             ctext = page.inner_text('#exSyncConfirm')
-            check('2 行を足し、3 行の DeleteFlag を TRUE にします' in ctext and '動画 4 本をコピーします' in ctext
+            check('2 行を足し、4 行の DeleteFlag を TRUE にします（うち 1 本は、どの保存場所にも動画がない行）' in ctext and '動画 4 本をコピーします' in ctext
                   and '動画 6 本を、退避先' in ctext, '実行の前に、行う内容の確認が出る')
             check('HDD 列に「T01H03」、NAS 列に「Z」と書きます' in ctext and 'CSV のすべての行に列が増えます' in ctext,
                   '確認に、保存場所の列を作って書くことが出る')
@@ -906,7 +912,7 @@ def main():
             page.wait_for_function("document.getElementById('syCopyN') && document.getElementById('syCopyN').textContent === '0 本'")
             outt = page.inner_text('#exSyncOut')
             check('同期が終わりました' in outt and 'コピー 4 本、退避先へ移動 6 本' in outt
-                  and '2 行を足し（うち DeleteFlag が TRUE のもの 1 行）、3 行の DeleteFlag を TRUE にしました' in outt
+                  and '2 行を足し（うち DeleteFlag が TRUE のもの 1 行）、4 行の DeleteFlag を TRUE にしました（うち 1 本は、どの保存場所にも動画がない行）' in outt
                   and 'そろったことを確かめました' in outt and '同期の記録' in outt and '書き込む前の CSV の控え' in outt,
                   '同期の結果、記録、控えが出る')
             check('保存場所の列: HDD（T01H03 8 本、なし 5 本）、NAS（Z 8 本、なし 5 本）。14 行に書きました（HDD、NAS 列を CSV の右端に作りました）' in outt
@@ -921,14 +927,16 @@ def main():
             lines = open(sy['csv'], encoding='cp932', newline='').read().split('\n')
             i_del = test_sync.REAL_HEADER.split(',').index('DeleteFlag')
             flags = sorted(x.split(',')[3] for x in lines if x.startswith(test_sync.S) and x.split(',')[i_del] == 'TRUE')
-            check(flags == ['IMG_0005.AVI', 'IMG_0005.AVI', 'IMG_0006.AVI', 'IMG_0008.AVI'],
+            check(flags == ['IMG_0005.AVI', 'IMG_0005.AVI', 'IMG_0006.AVI', 'IMG_0008.AVI', 'IMG_0010.AVI'],
                   'CSV の DeleteFlag が TRUE になり、行は消えない（%s）' % flags)
             new4 = [x.split(',') for x in lines if ',IMG_0004.AVI,' in x]
             check(len(new4) == 1 and new4[0][4:6] == [dt4, want4] and '足した行の DateTimeCorrected: 一つ前の動画の補正を足した 2 行' in outt,
                   '足した行の DateTimeCorrected に、一つ前の動画の補正を足した日時が入る（%s）' % (new4[0][4:6] if new4 else None))
             lost = [x for x in lines if ',IMG_0010.AVI,' in x]
-            check(len(lost) == 1 and lost[0].split(',')[i_del] == 'FALSE' and lost[0].endswith(',NA,NA'),
-                  '失われた動画（削除すると判断）の行は残り、DeleteFlag は FALSE のまま（%s）' % lost)
+            kept9 = [x for x in lines if x.startswith(test_sync.S) and ',IMG_0009.AVI,' in x]
+            check(len(lost) == 1 and lost[0].split(',')[i_del] == 'TRUE' and lost[0].endswith(',NA,NA')
+                  and len(kept9) == 1 and kept9[0].split(',')[i_del] == 'FALSE',
+                  'CSV にしかない行は、削除すると判断したものだけ DeleteFlag が TRUE になる（行は残る。残すと判断した行は FALSE のまま）')
             check(lines[0].endswith(',Species,HDD,NAS') and [x for x in lines if ',IMG_0002.AVI,' in x][0].endswith(',T01H03,Z')
                   and [x for x in lines if ',IMG_0005.AVI,' in x][0].endswith(',NA,NA')
                   and all(x.endswith(',,') for x in lines if x.startswith('N250103,')),
@@ -950,7 +958,9 @@ def main():
             page.check('#fMismatch')
             page.wait_for_timeout(400)
             left = page.evaluate("TM.S.view.map(i => TM.S.rows[i]).filter(r => !TM.S.ctx.get(r.id)).map(r => r.stem)")
-            check(sorted(left) == ['IMG_0009', 'IMG_0010', 'IMG_0011'], '不一致として残るのは、CSV にしかない動画と未判断の動画だけ（%s）' % left)
+            check(sorted(left) == ['IMG_0009', 'IMG_0011'], '不一致として残るのは、残すと判断した CSV にしかない動画と、未判断の動画だけ（%s）' % left)
+            deleted = page.evaluate("TM.S.rows.filter(r => r.flags & 128).map(r => r.stem).sort()")
+            check('IMG_0010' in deleted, '削除すると判断した CSV にしかない行は、同期のあと「削除済み」に移る（%s）' % deleted)
             page.screenshot(path=os.path.join(out, '19_after_sync.png'))
 
             # ---------------------------------------------------------------- 0.9.0: 野帳と照合、日時の修正、正とするファイルの一括選択

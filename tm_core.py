@@ -20,7 +20,7 @@ import tm_csv
 import tm_media
 import tm_notes
 
-VERSION = '0.9.0'
+VERSION = '0.9.1'
 
 # 状態のビット
 F_MISSING = 1    # 欠け（一部の保存場所にしかない）
@@ -3563,7 +3563,7 @@ def csv_apply(store, season, opts, job):
                    'any': どれかのフォルダ型の保存場所に動画があるもの（現存するすべての動画）
       decisions    行を足す対象の判断。['keep']（既定）、'delete'、'undecided'（未判断）を並べる
       flag_delete  「削除する」と判断した動画の行の DeleteFlag を TRUE にする（足す行も TRUE にする）。
-                   どの保存場所にも動画がない行（失われた動画）は、「削除する」と判断してあっても変えない
+                   どの保存場所にも動画がない行（CSV にしかない行）も、「削除する」と判断してあれば TRUE にする
       mark         CSV にしかない動画を「残す」と判断した行に、印（csvのみ）を付ける
       fix_dtc      日時の修正（動画ごとの補正）を DateTimeCorrected に書く（既定は書く）。CSV に行がある動画では、
                    その行の DateTime に補正を足した値に書き換える（判断の有無は問わない）。足す行にも使う
@@ -3631,7 +3631,7 @@ def csv_apply(store, season, opts, job):
         sets = {}            # 照合キー -> [(列番号, 値)]: DeleteFlag を TRUE にする動画
         mark_keys = set()    # 印を付ける動画
         changed_items = {}   # 照合キー -> (Station, ファイル名): すでにある行を変える動画
-        n_no_delflag = n_lost = 0
+        n_no_delflag = n_lost = n_flag_lost = 0
         # 日時の修正: fixes は動画ごとの補正、dtc_sets は、そのうち CSV の行の DateTimeCorrected が変わる動画
         fixes = load_fixes(con) if do_fix else {}
         dtc_sets = dtc_fix_sets(con, meta, fixes) if do_fix else {}
@@ -3641,17 +3641,22 @@ def csv_apply(store, season, opts, job):
                 if it['key'] in dtc_sets:
                     changed_items[it['key']] = (it['station'], cj['file'])
                 has_video = any(it['files'].values())
-                if not has_video and not it['flags'] & F_DELETED:
-                    n_lost += 1
-                if it['decision'] == 'delete' and flag_delete and has_video:
-                    # DeleteFlag を TRUE にするのは、いま動画があって、これから退避先へ移すものだけ。
-                    # どの保存場所にも動画がない行（失われた動画）は、記録としてそのまま残す
+                # lost: どの保存場所にも動画がない行（CSV にしかない行。削除の記録になっているものを除く）
+                lost = not has_video and not it['flags'] & F_DELETED
+                if it['decision'] == 'delete' and flag_delete:
+                    # 「削除する」と判断した動画の行は、DeleteFlag を TRUE にする。動画がある行は、このあと退避先へ移す。
+                    # どの保存場所にも動画がない行も、判断に従って TRUE にする（削除した動画の記録になり、不一致から外れる）
                     if i_delflag < 0:
                         n_no_delflag += 1
+                        n_lost += lost
                     elif cj.get('df') != DF_TRUE:
                         sets[it['key']] = [(i_delflag, 'TRUE')]
                         changed_items[it['key']] = (it['station'], cj['file'])
-                elif it['decision'] == 'keep' and i_mark >= 0 and mark_text and not has_video:
+                        n_flag_lost += lost
+                    continue
+                # 「削除する」のほかの判断では、動画がない行は変えずに残す（「残す」なら印を付ける）
+                n_lost += lost
+                if it['decision'] == 'keep' and i_mark >= 0 and mark_text and not has_video:
                     # すでに印が付いていると分かる行（記録してある行がすべて）は、書き換えの対象にしない
                     known = [r[i_mark] if i_mark < len(r) else '' for r in cj.get('rows') or []]
                     if not (cj['n'] <= len(known) and all(tm_csv.add_mark(v, mark_text) is None for v in known)):
@@ -3728,8 +3733,10 @@ def csv_apply(store, season, opts, job):
     res = {
         # flag_items: DeleteFlag を TRUE に書き換える動画、flagged: 書き換えた行数、
         # added_true: DeleteFlag を TRUE にして足した行数、no_delflag: 列がなくて TRUE にできなかった動画
-        # lost: どの保存場所にも動画がない行の動画（削除済みを除く）。行は変えずに残す
+        # lost: どの保存場所にも動画がない行の動画（削除済みを除く）のうち、行を変えずに残すもの
+        # flag_lost: どの保存場所にも動画がない行で、「削除する」の判断に従って DeleteFlag を TRUE にする動画（flag_items の内数）
         'flag_items': len(sets), 'flagged': 0, 'added_true': 0, 'no_delflag': n_no_delflag, 'lost': n_lost,
+        'flag_lost': n_flag_lost,
         'mark_items': len(mark_keys), 'marked': 0, 'rewritten': False, 'record_changes': '',
         # dtc_fix_items: 日時の修正で DateTimeCorrected を書き換える動画（CSV に行があるもの）、dtc_fixed: 書き換えた行数
         'dtc_fix_items': len(dtc_sets), 'dtc_fixed': 0, 'dtc_fix_verified': 0, 'dtc_fix_left': 0,

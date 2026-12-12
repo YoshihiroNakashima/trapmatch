@@ -10,13 +10,17 @@
   const F = { MISSING: 1, CSVONLY: 2, SIZE: 4, DUP: 8, EXTDIFF: 16, CSVEXT: 32, ZERO: 64, DELETED: 128 };
   const NEEDS = F.MISSING | F.CSVONLY | F.SIZE | F.DUP | F.ZERO;   // 判断が必要な状態
   const OKBIT = 0x1000;
-  // [ビット, 名前, 色の種類, 一覧での短い名前]
+  // [ビット, 名前, 色の種類, 一覧での短い名前, 補足]
+  // CSV にだけ行がある動画（どのフォルダにも動画がない）は、2 つに分かれる。DeleteFlag が TRUE でない行は「CSV のみ（未削除）」で、
+  // 判断が必要。DeleteFlag がすべて TRUE の行は「CSV のみ（削除済み）」で、削除した動画の記録（不一致ではない）。
+  // 2 つを足すと、所在パターンの「（フォルダの保存場所）になし」の本数になる
   const STATE_DEFS = [
-    [F.MISSING, '欠け', 'miss', '欠け'], [F.CSVONLY, 'CSV のみ', 'miss', 'CSV のみ'], [F.SIZE, 'サイズ違い', 'bad', 'サイズ違い'],
+    [F.MISSING, '欠け', 'miss', '欠け'],
+    [F.CSVONLY, 'CSV のみ（未削除）', 'miss', 'CSV のみ', 'CSV に行があり、どの保存場所にも動画がなく、DeleteFlag が TRUE でない動画です（判断が必要）。「削除する」と判断すると、同期で DeleteFlag を TRUE にして「削除済み」に移します'],
+    [F.DELETED, 'CSV のみ（削除済み）', 'info', '削除済み', 'CSV に行があり、どの保存場所にも動画がなく、DeleteFlag がすべて TRUE の動画です。削除した動画の記録で、不一致には数えません'],
+    [F.SIZE, 'サイズ違い', 'bad', 'サイズ違い'],
     [F.DUP, '場所内の重複', 'bad', '重複'], [F.EXTDIFF, '拡張子違い', 'info', '拡張子'], [F.CSVEXT, 'CSV の拡張子違い', 'info', 'CSV 拡張子'],
     [F.ZERO, 'サイズ 0', 'bad', 'サイズ 0'],
-    // CSV の行の DeleteFlag が TRUE で、どのフォルダにも動画がない（削除した動画の記録。不一致ではない）
-    [F.DELETED, '削除済み', 'info', '削除済み'],
   ];
   // CSV の Species 列の区分（1: NA、2: Add、4: そのほかの種名）と、DeleteFlag 列の区分（1: FALSE、2: TRUE、4: そのほか）
   function speciesHtml(code) {
@@ -40,7 +44,7 @@
   const DEC_API = { '': '', k: 'keep', d: 'delete', e: 'except' };
   const DEC_CODE = { '': '', keep: 'k', delete: 'd', except: 'e' };
   const ROW_H = 28;
-  const UI_VERSION = '0.9.0';      // この画面のプログラムの版（tm_core.py の VERSION と同じにする）
+  const UI_VERSION = '0.9.1';      // この画面のプログラムの版（tm_core.py の VERSION と同じにする）
 
   const S = {
     cfg: null, ffmpeg: false, dataDir: '', season: '', data: null, busy: false,
@@ -634,7 +638,7 @@
     $('pairs').innerHTML = pairs.map((p) =>
       `<button class="chip${p[2] ? '' : ' zero'}" data-pair="${p[0]},${p[1]}">${esc(d.sources[p[0]].name)} と ${esc(d.sources[p[1]].name)}<i>${nf(p[2])}</i></button>`).join('');
     $('states').innerHTML = STATE_DEFS.map((s) =>
-      `<button class="chip${stateCount.get(s[0]) ? '' : ' zero'}" data-state="${s[0]}">${s[1]}<i>${nf(stateCount.get(s[0]))}</i></button>`).join('') +
+      `<button class="chip${stateCount.get(s[0]) ? '' : ' zero'}" data-state="${s[0]}"${s[4] ? ` title="${esc(s[4])}"` : ''}>${s[1]}<i>${nf(stateCount.get(s[0]))}</i></button>`).join('') +
       `<button class="chip${okCount ? '' : ' zero'}" data-state="${OKBIT}">一致<i>${nf(okCount)}</i></button>`;
     const pats = Array.from(pat.entries()).sort((a, b) => b[1] - a[1]).slice(0, 16);
     $('patterns').innerHTML = pats.map(([mask, n]) => {
@@ -1481,11 +1485,21 @@
     // CSV にしかない動画: 「残す」としたときに付く印の説明
     const hasFile = d.sources.some((x) => x.type === 'folder' && x.files.length);
     const mk = data.csv && data.csv.mark;
-    if (csvInfo && !hasFile && mk && mk.text) {
-      h += '<div class="dsec"><h4>CSV にしかない動画</h4><p class="hint">' +
-        (mk.col ? `「残す」と判断すると、同期でこの行の ${esc(mk.col)} 列に「<b>${esc(mk.text)}</b>」と書きます（行は残ります）。`
-          : `印を書く列（${esc(mk.cols.join('、') || '指定なし')}）が CSV にないため、「残す」と判断しても「${esc(mk.text)}」の印は付きません。`) +
-        'どの判断でも、同期では行を消さず、DeleteFlag も変えません（「削除する」と判断しても、動画がないので行はそのまま残ります）。</p></div>';
+    if (csvInfo && !hasFile) {
+      h += '<div class="dsec"><h4>CSV にしかない動画</h4><p class="hint">';
+      if (d.flags & F.DELETED) {
+        h += 'DeleteFlag が TRUE の行で、どの保存場所にも動画がありません。削除した動画の記録として扱い、不一致には数えません。';
+      } else {
+        h += data.csv.has_delflag
+          ? '「削除する」と判断すると、同期でこの行の DeleteFlag を <b>TRUE</b> にします（削除した動画の記録になり、不一致から外れます）。'
+          : 'この CSV には DeleteFlag 列がないので、「削除する」と判断しても行は変わりません。';
+        if (mk && mk.text) {
+          h += mk.col ? `「残す」と判断すると、同期でこの行の ${esc(mk.col)} 列に「<b>${esc(mk.text)}</b>」と書きます。`
+            : `印を書く列（${esc(mk.cols.join('、') || '指定なし')}）が CSV にないため、「残す」と判断しても「${esc(mk.text)}」の印は付きません。`;
+        }
+        h += 'どの判断でも、行は消しません。';
+      }
+      h += '</p></div>';
     }
     if (d.dtfix) h += dtfixHtml(d);
     if (d.embedded && d.embedded.text) {
@@ -2475,12 +2489,12 @@
     let h = '<p>判断どおりに、動画と CSV をそろえます。「残す」と判断した動画は、ない保存場所へコピーします。' +
       '「削除する」と判断した動画は、退避先へ Season からの階層を保ったまま移し、元のフォルダからは消します。' +
       'CSV には、現存する動画の行を足し、「削除する」と判断した動画の行の DeleteFlag を TRUE にします（行は消しません）。' +
-      'どの保存場所にも動画がない行（失われた動画）は、そのまま残し、DeleteFlag も変えません。拡張子の違いは、そのままにします。</p>';
+      'どの保存場所にも動画がない行（CSV にしかない行）も、「削除する」と判断したものは DeleteFlag を TRUE にし、ほかの判断のものはそのまま残します。拡張子の違いは、そのままにします。</p>';
     for (const b of c.blocks) h += `<div class="warnbox">${esc(b)}</div>`;
     if (cv) {
       const nAdd = cv.add_keep + cv.add_delete;
       const parts = [`行を足す ${nf(nAdd)} 本（残す ${nf(cv.add_keep)}、削除する ${nf(cv.add_delete)}）`];
-      if (cv.has_delflag) parts.push(`DeleteFlag を TRUE にする ${nf(cv.flag)} 本（${nf(cv.flag_rows)} 行）`);
+      if (cv.has_delflag) parts.push(`DeleteFlag を TRUE にする ${nf(cv.flag)} 本（${nf(cv.flag_rows)} 行）` + (cv.flag_lost ? `（うち ${nf(cv.flag_lost)} 本は、CSV にしかない行）` : ''));
       if (cv.mark_col) parts.push(`${esc(cv.mark_col)} 列に「${esc(cv.mark_text)}」と書く ${nf(cv.mark)} 本`);
       const fx = cv.dtfix && (cv.dtfix.items || cv.dtfix.new) ? cv.dtfix : null;
       if (fx && fx.items) parts.push(`日時の修正で DateTimeCorrected を書き換える ${nf(fx.items)} 本（${nf(fx.rows)} 行）`);
@@ -2502,7 +2516,8 @@
           (pl.some((x) => !x.exists) ? `。${pl.filter((x) => !x.exists).map((x) => esc(x.col)).join('、')} 列はまだないので、CSV の右端に作ります（ほかの Season の行は空欄になります）` : '') + '。</p>';
         for (const x of c.places.cols) if (x.note) h += `<div class="warnbox">${esc(x.col)} 列（${esc(x.name)}）: ${esc(x.note)}</div>`;
       }
-      if (cv.lost) h += `<p class="hint">どの保存場所にも動画がない行の動画が ${nf(cv.lost)} 本あります。行はそのまま残し、DeleteFlag は変えません` + (cv.lost_delete ? `（「削除する」と判断してある ${nf(cv.lost_delete)} 本も同じです）` : '') + '。</p>';
+      if (cv.flag_lost) h += `<p class="hint">「削除する」と判断した ${nf(cv.flag_lost)} 本は、どの保存場所にも動画がない行（CSV にしかない行）です。動かす動画はなく、DeleteFlag だけを TRUE にします（削除した動画の記録になり、「削除済み」に移ります）。</p>`;
+      if (cv.lost) h += `<p class="hint">ほかに、どの保存場所にも動画がない行の動画が ${nf(cv.lost)} 本あります（「削除する」のほかの判断か、未判断）。行はそのまま残し、DeleteFlag は変えません。</p>`;
       if (!cv.has_delflag) h += '<p class="hint">この CSV には DeleteFlag 列がないので、TRUE にはできません。</p>';
       if (!cv.exists) h += '<div class="warnbox">CSV が見つかりません。</div>';
     }
@@ -2599,7 +2614,8 @@
     const lines = [];
     if (o.csv && cv) {
       const nAdd = cv.add_keep + cv.add_delete + (o.undecided_rows ? cv.add_undecided : 0);
-      lines.push(`CSV（${esc(cv.path)}）: ${nf(nAdd)} 行を足し、${nf(cv.has_delflag ? cv.flag_rows : 0)} 行の DeleteFlag を TRUE にします。書き込む前に控えを作ります。`);
+      lines.push(`CSV（${esc(cv.path)}）: ${nf(nAdd)} 行を足し、${nf(cv.has_delflag ? cv.flag_rows : 0)} 行の DeleteFlag を TRUE にします` +
+        (cv.has_delflag && cv.flag_lost ? `（うち ${nf(cv.flag_lost)} 本は、どの保存場所にも動画がない行）` : '') + '。書き込む前に控えを作ります。');
       if (o.dtfix && cv.dtfix && (cv.dtfix.items || cv.dtfix.new)) {
         lines.push(`日時の修正: ${dtfixText(cv.dtfix)}の DateTimeCorrected を、DateTime に補正を足した値にします` +
           (cv.dtfix.items ? `（${nf(cv.dtfix.rows)} 行を書き換えます。書き換えた行の一覧を残します）。` : '。'));
@@ -2627,7 +2643,8 @@
     const cr = r.csv;
     if (cr) {
       x += `<div>CSV: ${nf(cr.added)} 行を足し（うち DeleteFlag が TRUE のもの ${nf(cr.added_true)} 行）、` +
-        `${nf(cr.flagged)} 行の DeleteFlag を TRUE にしました` + (cr.marked ? `。印を付けた行 ${nf(cr.marked)} 行` : '') + '</div>';
+        `${nf(cr.flagged)} 行の DeleteFlag を TRUE にしました` + (cr.flag_lost ? `（うち ${nf(cr.flag_lost)} 本は、どの保存場所にも動画がない行）` : '') +
+        (cr.marked ? `。印を付けた行 ${nf(cr.marked)} 行` : '') + '</div>';
       x += dtcResultHtml(cr.dtc, cr.added);
       if (cr.dtc_fix_items) {
         x += `<div>日時の修正: ${nf(cr.dtc_fix_items)} 本（${nf(cr.dtc_fixed)} 行）の DateTimeCorrected を書き換えました。</div>`;

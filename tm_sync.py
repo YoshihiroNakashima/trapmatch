@@ -5,7 +5,8 @@
 - 「削除する」と判断した動画: 退避先（HDD の DeleteBackup フォルダ）へ、Season からの階層を保ったまま移し、
   元のフォルダからは消す。
 - CSV: 現存する動画の行を足し、「削除する」と判断した動画の行の DeleteFlag を TRUE にする（tm_core.csv_apply）。
-  どの保存場所にも動画がない行（失われた動画）は、そのまま残す（DeleteFlag も変えない）。
+  どの保存場所にも動画がない行（CSV にしかない行）も、「削除する」と判断したものは DeleteFlag を TRUE にする
+  （削除した動画の記録にする）。ほかの判断のものは、そのまま残す（DeleteFlag も変えない）。
 - CSV の保存場所の列: 動画がどの保存場所にあるか（HDD はボリューム名、NAS はドライブ文字）を、
   走査をやり直した結果から書く（write_places）。
 
@@ -381,22 +382,26 @@ def csv_counts(store, season, undecided_rows=False, mark=True):
         cols = [h.strip().casefold() for h in csv_meta['header']]
         has_delflag = 'deleteflag' in cols
         i_mark = tm_core.mark_column(csv_meta, cfg['settings']) if mark else -1
-        # lost: どの保存場所にも動画がない行の動画（失われた動画。削除済みを除く）。行は変えずに残す。
-        # lost_delete は、そのうち「削除する」と判断してあるもの（DeleteFlag は変えない）
-        out = {'add_keep': 0, 'add_delete': 0, 'add_undecided': 0, 'flag': 0, 'flag_rows': 0, 'mark': 0,
-               'lost': 0, 'lost_delete': 0, 'has_delflag': has_delflag, 'path': csv_meta['path']}
+        # flag: DeleteFlag を TRUE にする動画（「削除する」と判断した、CSV に行がある動画）。flag_lost は、そのうち
+        #       どの保存場所にも動画がないもの（CSV にしかない行。判断に従って、削除した動画の記録にする）
+        # lost: どの保存場所にも動画がない行の動画（削除済みを除く）のうち、行を変えずに残すもの
+        #       （「削除する」のほかの判断。DeleteFlag 列がない CSV では、「削除する」と判断したものも含む）
+        out = {'add_keep': 0, 'add_delete': 0, 'add_undecided': 0, 'flag': 0, 'flag_rows': 0, 'flag_lost': 0, 'mark': 0,
+               'lost': 0, 'has_delflag': has_delflag, 'path': csv_meta['path']}
         for decision, files_json, csv_json in con.execute('SELECT decision, files, csv FROM items'):
             has_video = any(json.loads(files_json).values())
             if csv_json:
                 cj = json.loads(csv_json)
                 is_true = tm_core.csv_tags(cj, csv_meta)[1] == tm_core.DF_TRUE
-                if not has_video and not (has_delflag and is_true):
-                    out['lost'] += 1
-                    out['lost_delete'] += decision == 'delete'
-                if decision == 'delete' and has_video and has_delflag and not is_true:
-                    out['flag'] += 1
-                    out['flag_rows'] += cj.get('n', 1)
-                elif decision == 'keep' and not has_video and i_mark >= 0 and cfg['settings'].get('mark_text'):
+                lost = not has_video and not (has_delflag and is_true)
+                if decision == 'delete' and has_delflag:
+                    if not is_true:
+                        out['flag'] += 1
+                        out['flag_rows'] += cj.get('n', 1)
+                        out['flag_lost'] += lost
+                    continue
+                out['lost'] += lost
+                if decision == 'keep' and not has_video and i_mark >= 0 and cfg['settings'].get('mark_text'):
                     out['mark'] += 1
             elif has_video:
                 if decision == 'keep':
@@ -1068,7 +1073,9 @@ def export_plan(store, season):
     c = csv_counts(store, season)
     if c:
         for label, n in (('CSV に行を追加（残す）', c['add_keep']), ('CSV に行を追加（削除する。DeleteFlag は TRUE）', c['add_delete']),
-                         ('CSV の DeleteFlag を TRUE にする', c['flag']), ('CSV の行に印を付ける', c['mark'])):
+                         ('CSV の DeleteFlag を TRUE にする', c['flag']),
+                         ('CSV の DeleteFlag を TRUE にする（うち、どの保存場所にも動画がない行）', c['flag_lost']),
+                         ('CSV の行に印を付ける', c['mark'])):
             if n:
                 rows.append([label, '', '', '', c['path'], '', '%d 本' % n])
         if c['lost']:
