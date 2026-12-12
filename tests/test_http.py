@@ -82,7 +82,9 @@ def server(tmp_path_factory):
         {'id': 'hdd', 'name': 'HDD', 'type': 'folder', 'path': tree['hdd']},
         {'id': 'nas', 'name': 'NAS', 'type': 'folder', 'path': tree['nas']},
         {'id': 'csv', 'name': 'CSV', 'type': 'csv', 'path': tree['csv']},
-    ], 'settings': {'exts': ['avi', 'mp4', 'mov', 'webm']}})
+    # この試験の動画には撮影日時を埋め込んであるので、DateTime の取得元を「埋め込まれた撮影日時、なければ更新日時」にする
+    # （既定は、動画を開かずにファイルの更新日時を使う）
+    ], 'settings': {'exts': ['avi', 'mp4', 'mov', 'webm'], 'dt_source': 'embedded_mtime'}})
     assert st == 200
     yield c, tree
     try:
@@ -438,7 +440,7 @@ def test_sync_needs_confirmation_and_can_be_cancelled(server, tmp_path_factory):
     bk = str(tmp_path_factory.mktemp('backup_hdd'))
     st, cfg = c.get('/api/state')
     conf = cfg['config']
-    assert conf['settings']['backup_folder'] == 'DeleteBackup' and conf['settings']['dt_source'] in ('embedded', 'embedded_mtime')
+    assert conf['settings']['backup_folder'] == 'DeleteBackup' and conf['settings']['dt_source'] == 'embedded_mtime'
     conf['settings']['backup_volume'] = bk
     c.post('/api/config', conf)
     c.post('/api/scan', {'season': S})

@@ -323,8 +323,28 @@ def main():
             page.fill('#fSearch', 'IMG_0014')
             page.wait_for_timeout(300)
             page.wait_for_selector('#addrow input')
+            # 既定では、動画を開かずに、ファイルの更新日時を使う（この動画には 2026/01/05 06:07:08 が埋め込んである）
             ph = page.get_attribute('#addrow input[data-col="DateTime"]', 'placeholder')
-            check(ph == '2026/01/05 06:07:08', 'CSV に足す行の DateTime に埋め込みの日時が出る（%s）' % ph)
+            hint = page.inner_text('#detail')
+            check(ph != '2026/01/05 06:07:08' and ph.startswith('20') and '空欄の DateTime には、ファイルの更新日時から %s が入ります。' % ph in hint,
+                  'CSV に足す行の DateTime には、既定でファイルの更新日時が出る（%s）' % ph)
+            # 取得元は「書き出しと実行」の窓で変えられる。埋め込みの撮影日時を読むようにすると、その日時が出る
+            def set_dt_source(value):
+                page.click('#btnExport')
+                page.wait_for_selector('#exDtSrc')
+                before = page.input_value('#exDtSrc')
+                page.select_option('#exDtSrc', value)
+                page.wait_for_function("TM.S.cfg.settings.dt_source === '%s'" % value)
+                text = page.inner_text('#exDtSrcHint')
+                page.keyboard.press('Escape')
+                page.wait_for_selector('#modal', state='hidden')
+                return before, text
+            before, text = set_dt_source('embedded_mtime')
+            check(before == 'mtime' and '動画を 1 本ずつ開いて読む' in text, '書き出しの窓で、DateTime の取得元を選べる（はじめは、ファイルの更新日時）')
+            page.wait_for_function("document.querySelector('#addrow input[data-col=\"DateTime\"]').placeholder === '2026/01/05 06:07:08'")
+            ph = page.get_attribute('#addrow input[data-col="DateTime"]', 'placeholder')
+            check(ph == '2026/01/05 06:07:08' and '埋め込まれた撮影日時から' in page.inner_text('#detail'),
+                  '埋め込みの撮影日時を読む設定にすると、CSV に足す行の DateTime に埋め込みの日時が出る（%s）' % ph)
             ph = page.get_attribute('#addrow input[data-col="Species"]', 'placeholder')
             check(ph == 'Add', 'CSV に足す行の Species に、既定値が薄い字で出る（%s）' % ph)
             # 既定値を設定で変える
@@ -795,8 +815,23 @@ def main():
             again = page.evaluate("TM.S.rows.filter(r => !(r.mask & ~TM.S.folderMask)).map(r => [r.stem, r.dtc, r.nw])")
             check(again == auto and page.evaluate("document.getElementById('dtcProg').hidden"),
                   'つないでから「もう一度読む」を押すと、日時が入る（%s）' % again)
+            # ここまでは、埋め込みの撮影日時を読む設定で確かめた。既定の「ファイルの更新日時」に戻すと、動画を開かずに
+            # 同じ値が出る（この試験の動画には撮影日時が埋め込まれていない）。読み取り待ちの動画は残らない
+            con = sqlite3.connect(os.path.join(base, 'data', 'seasons', test_sync.S + '.sqlite'))
+            con.execute("UPDATE items SET dt_emb = NULL, dt_kind = NULL, dt_src = NULL WHERE csv = ''")
+            con.commit()
+            con.close()
+            before, text = set_dt_source('mtime')
+            page.wait_for_function("!TM.S.rows.some(r => r.nw === 3) && !TM.S.dtcProg")
+            bytime = page.evaluate("TM.S.rows.filter(r => !(r.mask & ~TM.S.folderMask)).map(r => [r.stem, r.dtc, r.nw])")
+            con = sqlite3.connect(os.path.join(base, 'data', 'seasons', test_sync.S + '.sqlite'))
+            unread = con.execute("SELECT COUNT(*) FROM items WHERE csv = '' AND dt_emb IS NULL").fetchone()[0]
+            con.close()
+            check(before == 'embedded_mtime' and '動画を 1 本ずつ開かない' in text and bytime == auto and unread >= 2,
+                  'ファイルの更新日時を使う設定では、動画を開かずに日時が出る（開いていない動画 %d 本、%s）' % (unread, bytime))
             open_row('IMG_0004')
             page.wait_for_selector('#addrow')
+            check('動画の日時は、ファイルの更新日時です' in page.inner_text('#dtcStation'), '日時の補正の欄に、動画の日時の出どころが出る')
             page.check('#dtcStation input[value="prev"]')
             page.wait_for_function("TM.S.rows.find(r => r.stem === 'IMG_0004').dtc === '%s'" % want4)
             page.wait_for_function("document.querySelector('#dtcStation') && document.querySelector('#dtcStation').innerText.includes('選んだ入れ方')")

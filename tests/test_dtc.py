@@ -103,6 +103,13 @@ def set_mode(store, mode):
     store.save(cfg)
 
 
+def read_videos(store):
+    """DateTime の取得元を「埋め込まれた撮影日時、なければ更新日時」にする（動画を開いて読む。既定は開かない）。"""
+    cfg = store.config()
+    cfg['settings']['dt_source'] = 'embedded_mtime'
+    store.save(cfg)
+
+
 def keep_new(store):
     items = by_name(tm_core.load_payload(store, S))
     ids = [items[(st, name)][0] for st, name in NEW] + [items[('BSN0762', 'IMG_0005')][0]]
@@ -342,6 +349,7 @@ def test_the_way_is_chosen_station_by_station(env):
 def test_values_wait_until_the_video_time_is_read(env, monkeypatch):
     """「動画の日時のまま」と「一つ前の動画の補正」は、足す行の DateTime が要る。動画の日時を読むまでは未定と出す。"""
     t, store = env
+    read_videos(store)
     items = keep_new(store)
     set_mode(store, 'same')                       # 既定を変えただけでは、動画は読まない
     p = by_name(tm_core.load_payload(store, S))
@@ -371,11 +379,76 @@ def test_values_wait_until_the_video_time_is_read(env, monkeypatch):
     assert (r['pending'], r['unreadable']) == (0, 0) and all(v == ['NA', 1] for v in r['values'].values())
 
 
+def test_by_default_no_video_is_opened(env, monkeypatch):
+    """既定では、足す行の DateTime にファイルの更新日時を使う。一覧を出すときも、同期のときも、動画を開かない。"""
+    import tm_media
+    t, store = env
+    assert store.config()['settings']['dt_source'] == 'mtime'
+
+    def never(path):
+        raise AssertionError('動画を開いた: %s' % path)
+    monkeypatch.setattr(tm_media, 'embedded_datetime', never)
+    want = {(st, n): tt.strftime(FMT) for st, v in VIDEOS.items() for n, tt, _o, _c in v}
+    want[('BSN0762', 'IMG_0005')] = '2024-01-31T07:55:00Z'
+    new = NEW + [('BSN0762', 'IMG_0005')]
+    # 一覧には、読み取りを待たずに、これから入る値が出る
+    items = by_name(tm_core.load_payload(store, S))
+    assert all(items[k][10:12] == [want[k], 1] for k in new)
+    assert tm_core.dtc_read_all(store, S, fresh=True) == {'values': {}, 'pending': 0, 'unreadable': 0}
+    r = tm_core.set_station_dtc(store, S, items[('BSN0734', 'IMG_0003')][0], 'prev')
+    assert (r['pending'], r['unreadable']) == (0, 0) and r['values'][items[('BSN0734', 'IMG_0003')][0]] == [
+        '2024-01-17T17:52:00Z', 1]
+    # 同期でも開かない（ファイルがいまもあるかは確かめる）。DateTime は、ファイルの更新日時
+    keep_new(store)
+    res = sync(store)
+    assert res['csv']['added'] == 8 and res['csv']['look_read'] == 0 and res['csv']['added_mtime'] == 8
+    rows = rows_of(t)
+    assert all(rows[k]['DateTime'] == want[k] for k in new)
+    assert rows[('BSN0734', 'IMG_0003')]['DateTimeCorrected'] == '2024-01-17T17:52:00Z'
+    assert rows[('BSN0999', 'IMG_0001')]['DateTimeCorrected'] == want[('BSN0999', 'IMG_0001')]
+
+
+def test_embedded_time_is_used_only_when_asked(tmp_path):
+    """撮影日時を埋め込んだ動画でも、既定では更新日時を使う。取得元を変えると、埋め込みの日時を読んで使う。"""
+    base = str(tmp_path)
+    season = 'N260301'
+    when = datetime(2026, 3, 2, 10, 0, 0)
+    for root in ('hdd', 'nas'):
+        p = os.path.join(base, root, season, 'BSN0001', 'IMG_0001.AVI')
+        os.makedirs(os.path.dirname(p))
+        fixture.synth_avi(p, [fixture.jpeg_frame(i) for i in range(2)], idit='2026:03:01 09:08:07')
+        os.utime(p, (when.timestamp(), when.timestamp()))
+    with open(os.path.join(base, 'PRM_N.csv'), 'w', encoding='cp932', newline='') as f:
+        f.write(REAL_HEADER + '\n' + 'N250103,N250103,BSN0734,IMG_0001.AVI,2025-01-06T06:07:00Z,2025-01-06T06:07:00Z,TRUE,FALSE,'
+                + REAL_DEFAULT_TAIL + '\n')
+    store = tm_core.Store(os.path.join(base, 'data'))
+    store.save({'sources': [
+        {'id': 'hdd', 'name': 'HDD', 'type': 'folder', 'path': os.path.join(base, 'hdd')},
+        {'id': 'nas', 'name': 'NAS', 'type': 'folder', 'path': os.path.join(base, 'nas')},
+        {'id': 'csv', 'name': 'CSV', 'type': 'csv', 'path': os.path.join(base, 'PRM_N.csv')},
+    ], 'settings': {'exts': ['avi']}})
+    tm_core.run_scan(store, season, tm_core.Job('scan', season))
+    value = lambda: tm_core.load_payload(store, season)['items'][0][10:12]       # noqa: E731
+    assert value() == ['2026-03-02T10:00:00Z', 1]
+    # 詳細を開くと、確かめのために埋め込みの日時も読んで見せるが、既定では DateTime には使わない
+    item_id = tm_core.load_payload(store, season)['items'][0][0]
+    d = tm_core.item_detail(store, season, item_id)
+    assert d['embedded']['text'] == '2026-03-01T09:08:07Z' and d['fill'] == {
+        'text': '2026-03-02T10:00:00Z', 'origin': 'mtime', 'minute_only': False, 'dt_source': 'mtime'}
+    assert value() == ['2026-03-02T10:00:00Z', 1]
+    cfg = store.config()
+    cfg['settings']['dt_source'] = 'embedded_mtime'
+    store.save(cfg)
+    assert value() == ['2026-03-01T09:08:07Z', 1]
+    assert tm_core.item_detail(store, season, item_id)['fill']['origin'] == 'embedded'
+
+
 def test_video_times_are_read_for_the_whole_season(env, monkeypatch):
     """既定の入れ方（動画の日時のまま）では、Season を開いたときに、足す動画の日時を裏で読み進める。"""
     import time
     import tm_media
     t, store = env
+    read_videos(store)
     items = by_name(tm_core.load_payload(store, S))
     new = {k: items[k][0] for k in NEW + [('BSN0762', 'IMG_0005')]}
     assert all(items[k][10:12] == ['', 3] for k in new)                           # 読むまでは未定
@@ -427,6 +500,7 @@ def test_reading_in_parallel_keeps_the_order_and_the_values(env, monkeypatch):
     import time
     import tm_media
     t, store = env
+    read_videos(store)
     st = 'BSN0500'
     base = datetime(2024, 3, 1, 8, 0, 0)
     names = ['IMG_%04d' % i for i in range(1, 61)]
@@ -467,6 +541,7 @@ def test_the_faster_copy_is_opened_when_one_place_is_slow(env, monkeypatch):
     import time
     import tm_media
     t, store = env
+    read_videos(store)
     monkeypatch.setattr(tm_core, '_READ_COST', {})
     real = tm_media.embedded_datetime
     opened = {'hdd': 0, 'nas': 0}
@@ -491,6 +566,7 @@ def test_unreadable_videos_do_not_stall_the_reading(env, monkeypatch):
     """読めない動画（接続が切れているなど）は、読み取りを続けるあいだ繰り返し試さない。開き直したときに、もう一度試す。"""
     import tm_media
     t, store = env
+    read_videos(store)
     items = by_name(tm_core.load_payload(store, S))
     real = tm_media.embedded_datetime
     tried = []
@@ -520,6 +596,7 @@ def test_unreadable_videos_do_not_stall_the_reading(env, monkeypatch):
 def test_the_list_follows_the_detail_and_typed_values(env):
     """一覧に出す「これから入る値」は、詳細を開いて日時を読んだときと、行ごとの入力を変えたときにも変わる。"""
     t, store = env
+    read_videos(store)
     items = by_name(tm_core.load_payload(store, S))
     i9 = items[('BSN0999', 'IMG_0001')][0]
     value = lambda: by_name(tm_core.load_payload(store, S))[('BSN0999', 'IMG_0001')][10:12]      # noqa: E731
@@ -543,6 +620,7 @@ def test_the_list_follows_the_detail_and_typed_values(env):
 
 def test_typed_values_can_be_cleared(env):
     t, store = env
+    read_videos(store)
     items = by_name(tm_core.load_payload(store, S))
     i9 = items[('BSN0999', 'IMG_0001')][0]
     tm_core.set_field(store, S, i9, 'csv_fields', {'DateTime': '2024-02-01T12:30:00Z'})
@@ -555,6 +633,7 @@ def test_typed_values_can_be_cleared(env):
 def test_a_season_without_rows_uses_the_format_of_the_rest_of_the_csv(env):
     """Season の行が CSV にまだ 1 つもないときは、足す行の日時の書式を、CSV のほかの Season の行に合わせる。"""
     t, store = env
+    read_videos(store)
     new_season = 'N250501'
     when = datetime(2025, 5, 2, 3, 4, 5)
     for root in (t['hdd'], t['nas']):
@@ -587,7 +666,7 @@ def test_settings_saved_by_0_7_are_moved_to_the_new_default(tmp_path):
     # 0.8.0 で「あとで入力する」を選び直したら、そのまま使う
     store = saved(5, 'na')
     cfg = store.config()
-    assert cfg['settings']['cfg_version'] == tm_core.CFG_VERSION == 6
+    assert cfg['settings']['cfg_version'] == tm_core.CFG_VERSION == 7
     cfg['settings']['dtc_mode'] = 'na'
     store.save(cfg)
     assert tm_core.Store(data).config()['settings']['dtc_mode'] == 'na'

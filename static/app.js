@@ -40,7 +40,7 @@
   const DEC_API = { '': '', k: 'keep', d: 'delete', e: 'except' };
   const DEC_CODE = { '': '', keep: 'k', delete: 'd', except: 'e' };
   const ROW_H = 28;
-  const UI_VERSION = '0.8.1';      // この画面のプログラムの版（tm_core.py の VERSION と同じにする）
+  const UI_VERSION = '0.8.2';      // この画面のプログラムの版（tm_core.py の VERSION と同じにする）
 
   const S = {
     cfg: null, ffmpeg: false, dataDir: '', season: '', data: null, busy: false,
@@ -1146,7 +1146,8 @@
       return `<p class="hint">空欄の DateTime には、埋め込まれた撮影日時から <b>${esc(f.text)}</b> が入ります。${minute}</p>`;
     }
     if (f.origin === 'mtime') {
-      return `<p class="hint">空欄の DateTime には、ファイルの更新日時から <b>${esc(f.text)}</b> が入ります（埋め込まれた撮影日時がないため）。${minute}</p>`;
+      const why = f.dt_source === 'mtime' ? '' : '（埋め込まれた撮影日時がないため）';
+      return `<p class="hint">空欄の DateTime には、ファイルの更新日時から <b>${esc(f.text)}</b> が入ります${why}。${minute}</p>`;
     }
     if (f.origin === 'unreadable') {
       return '<p class="hint">動画を読めなかったため、空欄の DateTime は NA になります。保存場所の接続を確かめてください。</p>';
@@ -1164,7 +1165,7 @@
         (x.refs_more ? `、ほか ${nf(x.refs_more)} 通り` : '') + '。'
       : 'この Station には、補正の分かる CSV の行がありません（「一つ前の動画の補正」を選ぶと NA になります）。';
     return `<div class="dsec" id="dtcStation"><h4>日時の補正（${esc(x.station)}）</h4>` +
-      `<p class="hint">この Station で CSV に足す ${nf(x.n_new)} 本の DateTimeCorrected の入れ方を選びます。入る値は、一覧に青い字で出ます（動画の日時は、自動で読み取ります）。</p>` +
+      `<p class="hint">この Station で CSV に足す ${nf(x.n_new)} 本の DateTimeCorrected の入れ方を選びます。入る値は、一覧に青い字で出ます（動画の日時は、${S.cfg && S.cfg.settings.dt_source === 'mtime' ? 'ファイルの更新日時です' : '自動で読み取ります'}）。</p>` +
       '<div class="dtcsel">' + ['same', 'prev', 'na'].map((m) =>
         `<label><input type="radio" name="stDtc" value="${m}"${x.mode === m ? ' checked' : ''}>${DTC_LABEL[m]}</label>`).join('') + '</div>' +
       `<p class="hint" id="stDtcNote">${x.chosen ? 'この Station に選んだ入れ方です。<button class="link" id="stDtcClear">選択を外す</button>'
@@ -1291,6 +1292,11 @@
       S.cfg = r.config;
     } catch (e) { toast('設定を保存できませんでした: ' + e.message, true); return false; }
     refreshDetailOnly();
+    // 一覧に出している「これから入る値」も、新しい取得元の値に変える。動画を開く取得元にしたときは、読み取りを始める
+    if (S.data && S.showDtc) {
+      try { applyDtcValues(await api('/api/dtc', { season: S.season, all: true })); } catch (e) { /* 次に開いたときにそろう */ }
+      autoReadDtc();
+    }
     return true;
   }
   // 再生を止めずに、右側の詳細だけを読み直す
@@ -2256,14 +2262,21 @@
     if (cr && cr.record_changes) h += resultHtml('CSV で書き換えた行の記録', cr.record_changes);
     return h;
   }
+  function dtSrcHint(src) {
+    return src === 'mtime'
+      ? '動画に撮影日時が埋め込まれていないカメラ向けの設定です。動画を 1 本ずつ開かないので、同期が速くなります。'
+      : '動画を 1 本ずつ開いて読むので、本数が多いと時間がかかります。撮影日時を埋め込むカメラの動画があるときに選びます。';
+  }
   // 書き出しの窓: 追加する行の DateTime の取得元と、その根拠
   function dtSourceHtml(counts) {
     const src = counts.dt_source || 'embedded';
     const p = counts.dt_profile;
     let h = '<label class="setrow">追加する行の DateTime<select id="exDtSrc">' +
-      `<option value="embedded"${src === 'embedded' ? ' selected' : ''}>動画に埋め込まれた撮影日時のみ（なければ NA）</option>` +
-      `<option value="embedded_mtime"${src === 'embedded_mtime' ? ' selected' : ''}>埋め込まれた撮影日時、なければファイルの更新日時</option>` +
+      `<option value="mtime"${src === 'mtime' ? ' selected' : ''}>ファイルの更新日時（動画を開かない）</option>` +
+      `<option value="embedded_mtime"${src === 'embedded_mtime' ? ' selected' : ''}>動画を開いて、埋め込まれた撮影日時を読む。なければファイルの更新日時</option>` +
+      `<option value="embedded"${src === 'embedded' ? ' selected' : ''}>動画を開いて、埋め込まれた撮影日時を読む。なければ NA</option>` +
       '</select></label>';
+    h += `<p class="hint" id="exDtSrcHint">${dtSrcHint(src)}</p>`;
     h += '<p class="hint">書式は CSV の既存の行に合わせます。' +
       (p && p.minute_only ? 'この Season の既存の DateTime は分単位（秒が 00）なので、追加する値も秒を 00 に切り捨てます。' : '') + '</p>';
     if (p && p.mtime && p.mtime.n) {
@@ -2339,7 +2352,11 @@
     h += '<div class="mfoot"><button class="primary" data-close>閉じる</button></div>';
     const box = openModal(h);
     box.onchange = async (e) => {
-      if (e.target.id === 'exDtSrc') setDtSource(e.target.value);
+      if (e.target.id === 'exDtSrc') {
+        const hint = document.getElementById('exDtSrcHint');
+        if (hint) hint.textContent = dtSrcHint(e.target.value);
+        setDtSource(e.target.value);
+      }
       if (e.target.closest('#exSyncBox')) {            // 行う内容のチェックを変えたら、確認を出し直してもらう
         const out = document.getElementById('exSyncOut');
         if (out && document.getElementById('exSyncConfirm')) out.innerHTML = '';

@@ -950,9 +950,13 @@ def test_dt_source_setting_is_validated(tmp_path):
     assert cfg['settings']['dt_source'] == 'embedded_mtime'
     cfg = tm_core.Store.normalize({'settings': {'dt_source': 'embedded'}})
     assert cfg['settings']['dt_source'] == 'embedded'
-    # 既定は「埋め込まれた撮影日時、なければファイルの更新日時」（NA にしない）
+    # 既定は「ファイルの更新日時」（動画を開かない）
     cfg = tm_core.Store.normalize({'settings': {'dt_source': 'whatever'}})
-    assert cfg['settings']['dt_source'] == 'embedded_mtime' and tm_core.Store.normalize({})['settings']['dt_source'] == 'embedded_mtime'
+    assert cfg['settings']['dt_source'] == 'mtime' and tm_core.Store.normalize({})['settings']['dt_source'] == 'mtime'
+    # 0.5.0 から 0.8.1 で保存した設定（既定が「埋め込まれた撮影日時、なければ更新日時」だった）は、一度だけ既定に直す
+    old = lambda v, src: tm_core.Store.normalize({'settings': {'cfg_version': v, 'dt_source': src}})['settings']['dt_source']   # noqa: E731
+    assert (old(5, 'embedded_mtime'), old(6, 'embedded_mtime')) == ('mtime', 'mtime')
+    assert (old(6, 'embedded'), old(7, 'embedded_mtime'), old(7, 'embedded')) == ('embedded', 'embedded_mtime', 'embedded')
     assert tm_core.skip_dir('System Volume Information') and tm_core.skip_dir('$RECYCLE.BIN')
     assert not tm_core.skip_dir('N180812')
 

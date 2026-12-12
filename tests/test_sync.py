@@ -224,7 +224,7 @@ def test_default_sources_and_settings(tmp_path):
     assert len(cfg['sources'][1]['paths']) == 2 and cfg['sources'][0]['paths'] == [] and cfg['sources'][2]['path'] == ''
     st = cfg['settings']
     assert (st['dt_source'], st['backup_volume'], st['backup_folder'], st['cfg_version']) == (
-        'embedded_mtime', 'T03H05', 'DeleteBackup', tm_core.CFG_VERSION)
+        'mtime', 'T03H05', 'DeleteBackup', tm_core.CFG_VERSION)
     # 場所を入れていない保存場所は、照合の対象にならない
     assert tm_core.current_sources(cfg, 'N250102') == ([s for s in cfg['sources'] if s['id'] == 'nas'], [])
 
@@ -274,9 +274,16 @@ def test_species_and_deleteflag_are_shown(env):
     # DateTimeCorrected は、値をそのまま出す（行によって違えば並べる。空欄は空のまま）
     assert p['csv']['has_dtc'] and items[(ST, 'IMG_0001')][10] == '2025-01-05T07:12:00Z'
     assert items[(ST, 'IMG_0002')][10:12] == ['NA', 0] and items[(ST, 'IMG_0003')][10:12] == ['', 0]
-    # CSV に行がない動画（D）には、これから入る値が出る。既定は「動画の日時のまま」で、動画の日時を読むまでは
-    # 未定（区分 3）。読むと、DateTime に入る値と同じ日時になる（区分 1）
-    assert items[(ST, 'IMG_0004')][10:12] == ['', 3]
+    # CSV に行がない動画（D）には、これから入る値が出る。既定は「動画の日時のまま」で、動画の日時にはファイルの
+    # 更新日時を使うので、動画を開かなくても決まる（区分 1）。読み進めるものはない
+    assert items[(ST, 'IMG_0004')][10:12] == [mtime_text(t, ST, 'IMG_0004.AVI'), 1]
+    assert tm_core.dtc_read_all(store, S, fresh=True) == {'values': {}, 'pending': 0, 'unreadable': 0}
+    # 取得元を「埋め込まれた撮影日時、なければ更新日時」にすると、動画を読むまでは未定（区分 3）。読むと決まる
+    cfg = store.config()
+    cfg['settings']['dt_source'] = 'embedded_mtime'
+    store.save(cfg)
+    unread = {(p['stations'][a[1]], a[2]): a for a in tm_core.load_payload(store, S)['items']}
+    assert unread[(ST, 'IMG_0004')][10:12] == ['', 3]
     i4 = items[(ST, 'IMG_0004')][0]
     r = tm_core.dtc_read_all(store, S, fresh=True)
     assert r['pending'] == 0 and r['unreadable'] == 0 and r['values'][i4] == [mtime_text(t, ST, 'IMG_0004.AVI'), 1]

@@ -19,7 +19,7 @@ from datetime import datetime, timedelta
 import tm_csv
 import tm_media
 
-VERSION = '0.8.1'
+VERSION = '0.8.2'
 
 # 状態のビット
 F_MISSING = 1    # 欠け（一部の保存場所にしかない）
@@ -123,9 +123,10 @@ DEFAULT_SETTINGS = {
     'autoplay': True,
     'embedded_tz': 'asis',   # 'asis': 記録されたままの時刻 / 'utc': UTC とみなして PC の時刻帯に直す
     # CSV に足す行の DateTime の取得元
-    #   'embedded':       動画に埋め込まれた撮影日時のみ（なければ NA）
-    #   'embedded_mtime': 埋め込まれた撮影日時、なければファイルの更新日時（既定。NA にはしない）
-    'dt_source': 'embedded_mtime',
+    #   'mtime':          ファイルの更新日時（既定。動画を開かない。走査のときに読んだ値を使う）
+    #   'embedded_mtime': 動画を開いて、埋め込まれた撮影日時を読む。なければファイルの更新日時
+    #   'embedded':       動画を開いて、埋め込まれた撮影日時を読む。なければ NA
+    'dt_source': 'mtime',
     # CSV に足す行の DateTimeCorrected（カメラの時計のずれを直した日時）の入れ方
     #   'same': 動画の日時のまま（DateTime と同じ値。既定。動画の日時は、Season を開いたときに自動で読む）
     #   'prev': 同じ Station で一つ前の動画の補正（DateTimeCorrected と DateTime の差）を適用する
@@ -200,7 +201,7 @@ NON_VIDEO_EXTS = {
 
 DEFAULT_DT_FORMAT = '%Y/%m/%d %H:%M:%S'
 
-DT_SOURCES = ('embedded', 'embedded_mtime')
+DT_SOURCES = ('mtime', 'embedded_mtime', 'embedded')
 
 # NAS やOS が作る管理用のフォルダ（Synology の @eaDir、#recycle など）は読まない
 SKIP_DIR_PREFIXES = ('@', '.', '$', '#recycle', '#snapshot')
@@ -316,7 +317,8 @@ def format_dt(dt, fmt):
 
 # 設定の形の版。5: 0.5.0 で、保存場所が場所を複数持てるようになった。
 # 6: 0.8.0 で、足す行の DateTimeCorrected の既定を「動画の日時のまま」にした
-CFG_VERSION = 6
+# 7: 0.8.2 で、足す行の DateTime の既定を「ファイルの更新日時（動画を開かない）」にした
+CFG_VERSION = 7
 
 
 def int_or(v, default):
@@ -463,6 +465,11 @@ class Store(object):
             o['embedded_tz'] = st['embedded_tz']
         if st.get('dt_source') in DT_SOURCES:
             o['dt_source'] = st['dt_source']
+        if int_or(st.get('cfg_version'), 0) in (5, 6) and st.get('dt_source') == 'embedded_mtime':
+            # 0.5.0 から 0.8.1 で保存した設定は、既定が「埋め込まれた撮影日時、なければ更新日時」だった。使っている
+            # カメラの動画には撮影日時が入っておらず、動画を開くのが空振りになるので、0.8.2 からは「ファイルの更新日時」を
+            # 既定にした。一度だけそちらに直す（0.8.2 で選び直した値は、そのまま使う）
+            o['dt_source'] = 'mtime'
         if st.get('dtc_mode') in DTC_MODES:
             o['dtc_mode'] = st['dtc_mode']
         if int_or(st.get('cfg_version'), 0) == 5 and st.get('dtc_mode') == 'na':
@@ -1724,22 +1731,29 @@ def mark_info(csv_meta, settings):
             'cols': list(settings.get('mark_cols') or [])}
 
 
+def reads_embedded(settings):
+    """足す行の DateTime を決めるのに、動画を開いて埋め込みの撮影日時を読むか（取得元が「ファイルの更新日時」なら読まない）。"""
+    return settings.get('dt_source') != 'mtime'
+
+
 def fill_datetime(it, used, settings, fmt, minute_only):
     """CSV に足す行の DateTime。(文字列, 由来) を返す。
 
     由来: 'embedded'（埋め込まれた撮影日時）、'mtime'（ファイルの更新日時）、
           'na'（どちらも使えない）、'unreadable'（動画を読めなかった）
+    取得元が「ファイルの更新日時」のときは、埋め込みの撮影日時を読んであっても使わない（動画を読めたかどうかも関係しない）。
     既存の DateTime が分単位の CSV では、秒を 00 に切り捨てて既存の行にそろえる。
     """
-    if it.get('dt_unreadable'):
+    embedded = reads_embedded(settings)
+    if embedded and it.get('dt_unreadable'):
         return 'NA', 'unreadable'
     dt = None
     origin = 'na'
-    if it.get('dt_emb') and it['dt_emb'] != 'NA':
+    if embedded and it.get('dt_emb') and it['dt_emb'] != 'NA':
         dt = tm_media.apply_tz(datetime.strptime(it['dt_emb'], '%Y-%m-%d %H:%M:%S'),
                                it['dt_kind'], settings.get('embedded_tz', 'asis'))
         origin = 'embedded'
-    elif settings.get('dt_source') == 'embedded_mtime':
+    elif settings.get('dt_source') in ('mtime', 'embedded_mtime'):
         m = oldest_mtime(it['files'], used)
         dt = local_time(m[0]) if m is not None else None
         origin = 'mtime' if dt is not None else 'na'
@@ -1968,6 +1982,8 @@ def dtc_read(con, meta, cfg, station=None, budget=4.0, failed=None, first=None):
     if failed is None:
         failed = set()
     settings = cfg['settings']
+    if not reads_embedded(settings):
+        return [], 0, 0                 # DateTime はファイルの更新日時から決まるので、動画を開かない
     sql, args = "SELECT id, station, csv_fields FROM items WHERE csv = '' AND dt_emb IS NULL", []
     if station is not None:
         sql += ' AND station = ? COLLATE NOCASE'
@@ -2016,7 +2032,8 @@ def dtc_plan(con, meta, cfg, station=None, budget=0.0, failed=None, only=None):
     区分: 1 = 入る値が決まっている、3 = 動画の日時をまだ読んでいないので未定
     DateTimeCorrected を行ごとに入力してある動画は、その値になる（同期でも、その値を書く）。
     「あとで入力する」の Station は、動画を読まずに NA と決まる。ほかの入れ方では、足す行の DateTime が要るので、
-    埋め込みの撮影日時を読んだことのない動画は未定になる。budget（秒）を渡すと、先にそのあいだ未読の動画を読む
+    DateTime の取得元が埋め込みの撮影日時のときは、それを読んだことのない動画は未定になる（取得元がファイルの
+    更新日時なら、読まなくても決まる）。budget（秒）を渡すと、先にそのあいだ未読の動画を読む
     （dtc_read）。station を渡すと、その Station だけを調べる。only に動画の番号を渡すと、その動画だけを調べる。
     failed（読めなかった動画の番号の集合）にある未定の動画は、「読めなかった」に数える。
     """
@@ -2057,6 +2074,7 @@ def dtc_plan(con, meta, cfg, station=None, budget=0.0, failed=None, only=None):
     cols = {h.strip().casefold(): i for i, h in reversed(list(enumerate(csv_meta['header'])))}
     i_dt = csv_meta['i_dt']
     i_dtc = col_index(csv_meta, 'datetimecorrected')
+    embedded = reads_embedded(settings)
     for item_id, st, files, cf, dt_emb, dt_kind, ord_ in cand:
         mode = modes[st]
         cf = json.loads(cf) if cf else None
@@ -2068,7 +2086,7 @@ def dtc_plan(con, meta, cfg, station=None, budget=0.0, failed=None, only=None):
             out[item_id] = ['NA', 1]
             continue
         typed = _typed_dt(cf, cols, i_dt)
-        if not typed and i_dt >= 0 and dt_emb is None:
+        if not typed and i_dt >= 0 and embedded and dt_emb is None:
             if failed and item_id in failed:
                 unreadable += 1
             else:
@@ -2078,7 +2096,7 @@ def dtc_plan(con, meta, cfg, station=None, budget=0.0, failed=None, only=None):
         text = typed
         # ファイルの一覧は、埋め込みの撮影日時がなくて更新日時を使うときだけ要る
         it = {'id': item_id, 'station': st, 'ord': ord_, 'dt_emb': dt_emb, 'dt_kind': dt_kind,
-              'files': json.loads(files) if (not dt_emb or dt_emb == 'NA') else {}}
+              'files': json.loads(files) if (not embedded or not dt_emb or dt_emb == 'NA') else {}}
         if not typed and i_dt >= 0:
             if minute_only is None:
                 minute_only = bool((dt_profile(con, meta) or {}).get('minute_only'))
@@ -2734,7 +2752,8 @@ def export_csv(store, season, opts, job):
         refs = dtc_refs(con, meta) if any(
             station_dtc_mode(meta, settings, it['station'])[0] == 'prev' for it in to_add) else {}
         dtc_counts = {}
-        probe = lambda x: probe_embedded(meta, x) if x['dt_emb'] is None else False       # noqa: E731
+        embedded = reads_embedded(settings)
+        probe = lambda x: probe_embedded(meta, x) if embedded and x['dt_emb'] is None else False    # noqa: E731
         for n, (it, found) in enumerate(parallel_map(probe, to_add), 1):
             it['dt_unreadable'] = False
             if found is not False:
@@ -3021,14 +3040,15 @@ def csv_apply(store, season, opts, job):
         rows = []
         added = []
         n_changed = n_unreadable = n_emb = n_mtime = n_na = n_added_true = n_read = 0
+        embedded = reads_embedded(settings)
 
         def look(it):
-            # 行を足す動画を 1 本ずつ確かめる: 走査のときと同じ大きさのファイルがいまもあるか。DateTime に入れる
-            # 撮影日時をまだ読んでいなければ、動画を開いて読む。スレッドで動くので、ここでは保存しない
+            # 行を足す動画を 1 本ずつ確かめる: 走査のときと同じ大きさのファイルがいまもあるか。DateTime の取得元が
+            # 埋め込みの撮影日時で、まだ読んでいなければ、動画を開いて読む。スレッドで動くので、ここでは保存しない
             if not _still_there(it, basis, offline, meta['season']):
                 return 'changed', None
             typed = any(cols.get(k.strip().casefold()) == i_dt and v for k, v in (it['csv_fields'] or {}).items())
-            if i_dt >= 0 and not typed and it['dt_emb'] is None:
+            if i_dt >= 0 and not typed and embedded and it['dt_emb'] is None:
                 return 'read', probe_embedded(meta, it, offline)
             return 'ok', None
 
